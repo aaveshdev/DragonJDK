@@ -1,0 +1,393 @@
+var JAnnotations=[] var JTypeVars={} var jt=[] var jp=0 var jsource="" var jpackage="" var jimports={}
+func jlex(s) {
+    var out=[] var i=0 var line=1
+    while i<len(s) {
+        var c=s[i] var next="" if i+1<len(s) {next=s[i+1]}
+        if c==" " or c=="\t" or c=="\r" or c=="\n" {if c=="\n" {line=line+1} i=i+1 continue}
+        if c=="/" and next=="/" {while i<len(s) and s[i]!="\n" {i=i+1} continue}
+        if c=="/" and next=="*" {
+            i=i+2 var done=False
+            while i+1<len(s) {if s[i]=="*" and s[i+1]=="/" {i=i+2 done=True break} if s[i]=="\n" {line=line+1} i=i+1}
+            if not done {jfail("unterminated comment")}
+            continue
+        }
+        if c=="\"" or c=="'" {
+            var quote=c var val="" var closed=False i=i+1
+            while i<len(s) {
+                c=s[i] i=i+1
+                if c==quote {closed=True break}
+                if c=="\n" {jfail("newline in literal")}
+                if c=="\\" {
+                    if i>=len(s) {jfail("unfinished escape")}
+                    c=s[i] i=i+1
+                    var esc={"n":"\n","r":"\r","t":"\t","b":"\b","f":"\f","\\":"\\","\"":"\"","'":"'"}
+                    if esc[c]==null {jfail("unsupported escape: "+c)} c=esc[c]
+                }
+                val=val+c
+            }
+            if not closed {jfail("unterminated literal")}
+            if quote=="'" {if len(val)!=1 or ord(val)>65535 {jfail("invalid char literal")} out.push(["char",ord(val),line])}
+            else {out.push(["str",val,line])}
+            continue
+        }
+        if c>="0" and c<="9" or c=="." and next>="0" and next<="9" {
+            var st=i i=i+1
+            while i<len(s) and s[i]>="0" and s[i]<="9" {i=i+1}
+            var floating=c=="."
+            if i<len(s) and s[i]=="." {
+                floating=True i=i+1
+                while i<len(s) and s[i]>="0" and s[i]<="9" {i=i+1}
+            }
+            if i<len(s) and (s[i]=="e" or s[i]=="E") {
+                floating=True i=i+1
+                if i<len(s) and (s[i]=="+" or s[i]=="-") {i=i+1}
+                var expstart=i
+                while i<len(s) and s[i]>="0" and s[i]<="9" {i=i+1}
+                if expstart==i {jfail("missing exponent digits")}
+            }
+            var spelling=s.substring(st,i) var wide=False
+            var single=False
+            if i<len(s) and (s[i]=="F" or s[i]=="f") {floating=True single=True i=i+1}
+            if i<len(s) and (s[i]=="D" or s[i]=="d") {floating=True i=i+1}
+            if floating {var d=parse_float(spelling) if d==null {jfail("invalid double literal")} out.push([single?"float":"double",d,line]) continue}
+            if i<len(s) and (s[i]=="L" or s[i]=="l") {wide=True i=i+1}
+            if len(spelling)>1 and spelling[0]=="0" {jfail("octal literals unsupported")}
+            var v=parse_int(spelling)
+            if wide {
+                if spelling=="9223372036854775808" {out.push(["longmin",spelling,line])}
+                elif v==null {jfail("long literal outside signed 64-bit range")}
+                else {out.push(["long",v,line])}
+            } else {
+                if v==null or v>2147483648 {jfail("integer literal outside supported range")}
+                out.push(["num",v,line])
+            }
+            continue
+        }
+        if (c>="a" and c<="z") or (c>="A" and c<="Z") or c=="_" or c=="$" {
+            var st2=i i=i+1
+            while i<len(s) {
+                var b=s[i]
+                if (b>="a" and b<="z") or (b>="A" and b<="Z") or (b>="0" and b<="9") or b=="_" or b=="$" {i=i+1} else {break}
+            }
+            out.push(["id",s.substring(st2,i),line]) continue
+        }
+        if c==">" and next==">" and i+2<len(s) and s[i+2]==">" {out.push(["sym",">>>",line]) i=i+3 continue}
+        var pair=c+next
+        if ["->","==","!=","<=",">=","&&","||","++","--","+=","-=","*=","/=","%=","<<",">>"].contains(pair) {out.push(["sym",pair,line]) i=i+2}
+        elif "{}();,.[]=+-*/%<>!&|^~?:@".contains(c) {out.push(["sym",c,line]) i=i+1}
+        else {jfail("unsupported character "+c+" at line "+str(line))}
+    }
+    out.push(["eof","<eof>",line]) return out
+}
+func jtok() {return jt[jp]}
+func jpeek() {return jt[jp][1]}
+func jlook(n) {if jp+n>=len(jt) {return "<eof>"} return jt[jp+n][1]}
+func jerr(msg) {jfail(jsource+":"+str(jtok()[2])+": "+msg)}
+func jtake() {var t=jt[jp] if t[0]=="eof" {jerr("unexpected end of source")} jp=jp+1 return t}
+func jat(s) {return jtok()[0]!="str" and jpeek()==s}
+func jeat(s) {if jat(s) {jtake() return True} return False}
+func jexpect(s) {if not jeat(s) {jerr("expected '"+s+"', found '"+str(jpeek())+"'")}}
+func jid() {var t=jtake() if t[0]!="id" {jerr("expected identifier")} return t[1]}
+func jqualified() {var n=jid() while jeat(".") {n=n+"/"+jid()} return n}
+func jresolve(n) {
+    if n.contains("/") {return n}
+    if jimports[n]!=null {return jimports[n]}
+    if ["String","Object","System","Integer","Long","Double","Float","Boolean","Byte","Short","Character","Class","Runnable","Thread","Deprecated","Override","SuppressWarnings","Math","StringBuilder","Throwable","Exception","RuntimeException","ArithmeticException","NullPointerException","IllegalArgumentException","NumberFormatException","IndexOutOfBoundsException","ArrayIndexOutOfBoundsException","NegativeArraySizeException","ClassCastException","IllegalStateException","ArrayStoreException","StringIndexOutOfBoundsException"].contains(n) {return "java/lang/"+n}
+    if jpackage!="" {return jpackage+"/"+n}
+    return n
+}
+func jgclose() {
+    if jeat(">") {return null}
+    if jat(">>") or jat(">>>") {jt[jp][1]=jpeek().substring(1,len(jpeek())) return null}
+    jerr("expected generic close")
+}
+func jgparams() {
+    var names=[]
+    if jeat("<") {
+        while True {
+            var n=jid() if JTypeVars[n]!=null {jerr("duplicate type parameter")}
+            JTypeVars[n]=True names.push(n)
+            if jeat("extends") {var bound=jtype() if bound!="Ljava/lang/Object;" {jerr("only unbounded type parameters supported")}}
+            if not jeat(",") {break}
+        }
+        jgclose()
+    }
+    return names
+}
+func jbasetype() {
+    var n=jqualified()
+    var simple={"int":"I","long":"J","double":"D","float":"F","boolean":"Z","char":"C","byte":"B","short":"S","void":"V"}
+    if simple[n]!=null {return simple[n]}
+    if JTypeVars[n]!=null {return "T"+n+";"}
+    var out="L"+jresolve(n)
+    if jeat("<") {
+        out=out+"<"
+        if not jat(">") {
+            var ty=jtype() if not jtypeRef(ty) {jerr("primitive type argument")}
+            out=out+ty
+            while jeat(",") {ty=jtype() if not jtypeRef(ty) {jerr("primitive type argument")} out=out+ty}
+        }
+        jgclose() out=out+">"
+    }
+    return out+";"
+}
+func jtype() {
+    var t=jbasetype()
+    while jeat("[") {jexpect("]") t="["+t}
+    return t
+}
+func jargs() {
+    var a=[] jexpect("(")
+    if not jat(")") {a.push(jexpr(1)) while jeat(",") {a.push(jexpr(1))}}
+    jexpect(")") return a
+}
+func jprimary() {
+    var e=null var t=jtake() var v=t[1]
+    if t[0]=="num" {if v>2147483647 {jerr("integer literal too large")} e=["lit","I",v]}
+    elif t[0]=="double" {e=["lit","D",v]}
+    elif t[0]=="float" {e=["lit","F",v]}
+    elif t[0]=="long" {e=["lit","J",v]}
+    elif t[0]=="longmin" {jerr("long literal too large without unary minus")}
+    elif t[0]=="str" {e=["lit","Ljava/lang/String;",v]}
+    elif t[0]=="char" {e=["lit","C",v]}
+    elif v=="true" or v=="false" {e=["lit","Z",v=="true"?1:0]}
+    elif v=="null" {e=["lit","null",null]}
+    elif v=="(" {e=jexpr(1) jexpect(")")}
+    elif v=="new" {
+        var ty=jbasetype()
+        if jeat("[") {
+            var dims=[jexpr(1)] jexpect("]") var total=1 var trailing=False
+            while jeat("[") {
+                total=total+1
+                if jeat("]") {trailing=True}
+                else {if trailing {jerr("specified dimension after empty dimension")} dims.push(jexpr(1)) jexpect("]")}
+            }
+            if total==1 {e=["array",ty,dims[0]]}
+            else {e=["multiarray",("["*total)+ty,dims]}
+        }
+        else {e=["new",ty,jargs()]}
+    } elif t[0]=="id" {e=["var",v]}
+    else {jerr("expected expression")}
+    while True {
+        if jeat(".") {e=["member",e,jid()]}
+        elif jat("(") {e=["call",e,jargs()]}
+        elif jeat("[") {var index=jexpr(1) jexpect("]") e=["index",e,index]}
+        else {break}
+    }
+    return e
+}
+func jcastAhead() {
+    if not jat("(") or jt[jp+1][0]!="id" {return False}
+    var k=jp+1 var primitive=["byte","short","char","int","long","double","float","boolean"].contains(jt[k][1])
+    k=k+1
+    while k+1<len(jt) and jt[k][1]=="." and jt[k+1][0]=="id" {k=k+2}
+    while k+1<len(jt) and jt[k][1]=="[" and jt[k+1][1]=="]" {k=k+2 primitive=False}
+    if k+1>=len(jt) or jt[k][1]!=")" {return False}
+    var t=jt[k+1] return (t[0]=="id" and t[1]!="instanceof") or ["num","long","double","float","str","char","longmin"].contains(t[0]) or ["(","!","~"].contains(t[1]) or (primitive and ["+","-"].contains(t[1]))
+}
+func junary() {
+    if jcastAhead() {jexpect("(") var ty=jtype() jexpect(")") return ["cast",ty,junary()]}
+    if jat("-") or jat("+") or jat("!") or jat("~") {
+        var op=jtake()[1]
+        if op=="-" and jtok()[0]=="longmin" {jtake() return ["lit","J",-9223372036854775808]}
+        if op=="-" and jtok()[0]=="num" and jpeek()==2147483648 {jtake() return ["lit","I",-2147483648]}
+        return ["un",op,junary()]
+    }
+    return jprimary()
+}
+var jprec={"||":1,"&&":2,"|":3,"^":4,"&":5,"==":6,"!=":6,"instanceof":7,"<":7,">":7,"<=":7,">=":7,"<<":8,">>":8,">>>":8,"+":9,"-":9,"*":10,"/":10,"%":10}
+func jlambdaAhead() {
+    if jtok()[0]=="id" and jlook(1)=="->" {return True}
+    if not jat("(") {return False}
+    var k=jp+1
+    if jt[k][1]==")" {return jt[k+1][1]=="->"}
+    while k<len(jt) and jt[k][0]=="id" {
+        k=k+1
+        if jt[k][1]==")" {return jt[k+1][1]=="->"}
+        if jt[k][1]!="," {return False}
+        k=k+1
+    }
+    return False
+}
+func jlambda() {
+    var names=[]
+    if jeat("(") {
+        if not jat(")") {names.push(jid()) while jeat(",") {names.push(jid())}}
+        jexpect(")")
+    } else {names.push(jid())}
+    jexpect("->")
+    if jat("{") {return ["lambda",names,jstmt(),True]}
+    return ["lambda",names,jexpr(1),False]
+}
+func jexpr(minp) {
+    if minp==1 and jlambdaAhead() {return jlambda()}
+    var e=junary()
+    while (jtok()[0]=="sym" or jat("instanceof")) and jprec[jpeek()]!=null and jprec[jpeek()]>=minp {
+        var op=jtake()[1] if op=="instanceof" {e=["instanceof",e,jtype()]} else {var r=jexpr(jprec[op]+1) e=["bin",op,e,r]}
+    }
+    if minp==1 and jeat("?") {var yes=jexpr(1) jexpect(":") e=["ternary",e,yes,jexpr(1)]}
+    return e
+}
+func jdecl() {
+    if jtok()[0]!="id" {return False}
+    if jlook(1)=="<" {
+        // Inspect a complete balanced type argument list before accepting a declaration.
+        var k=jp+1 var depth=0
+        while k<len(jt) {
+            var t=jt[k][1]
+            if t=="<" {depth=depth+1}
+            elif t==">" or t==">>" or t==">>>" {depth=depth-len(t)}
+            elif not (jt[k][0]=="id" or ["[","]",",","."].contains(t)) {return False}
+            k=k+1
+            if depth==0 {while k+1<len(jt) and jt[k][1]=="[" and jt[k+1][1]=="]" {k=k+2} return k<len(jt) and jt[k][0]=="id"}
+            if depth<0 {return False}
+        }
+    }
+    if ["int","long","double","boolean","char","String"].contains(jpeek()) and (jt[jp+1][0]=="id" or jlook(1)=="[") {return True}
+    return jt[jp+1][0]=="id" or (jlook(1)=="[" and jlook(2)=="]")
+}
+func jsimple(decl) {
+    if decl and jdecl() {
+        var ty=jeat("var")?"#infer":jtype() var n=jid() var e=null
+        if jeat("=") {e=jexpr(1)}
+        return ["var",ty,n,e]
+    }
+    var lhs=jexpr(1)
+    if ["=","+=","-=","*=","/=","%="].contains(jpeek()) {
+        var op=jtake()[1] return ["set",lhs,op,jexpr(1)]
+    }
+    if jeat("++") {return ["set",lhs,"+=",["lit","I",1]]}
+    if jeat("--") {return ["set",lhs,"-=",["lit","I",1]]}
+    return ["expr",lhs]
+}
+func jstmt() {
+    if jeat("{") {var ss=[] while not jeat("}") {ss.push(jstmt())} return ["block",ss]}
+    if jeat(";") {return ["block",[]]}
+    if jeat("if") {jexpect("(") var c=jexpr(1) jexpect(")") var a=jstmt() var b=null if jeat("else") {b=jstmt()} return ["if",c,a,b]}
+    if jeat("do") {var body0=jstmt() jexpect("while") jexpect("(") var cond0=jexpr(1) jexpect(")") jexpect(";") return ["do",body0,cond0]}
+    if jeat("while") {jexpect("(") var c2=jexpr(1) jexpect(")") return ["while",c2,jstmt()]}
+    if jeat("switch") {
+        jexpect("(") var selector=jexpr(1) jexpect(")") jexpect("{") var groups=[]
+        while not jeat("}") {
+            var label=null
+            if jeat("case") {label=jexpr(1)} else {jexpect("default")}
+            jexpect(":") var statements=[]
+            while not jat("case") and not jat("default") and not jat("}") {statements.push(jstmt())}
+            groups.push([label,statements])
+        }
+        return ["switch",selector,groups]
+    }
+    if jeat("for") {
+        jexpect("(")
+        if jdecl() {
+            var saved=jp var t=jtype() var name=jid()
+            if jeat(":") {var iterable=jexpr(1) jexpect(")") return ["foreach",t,name,iterable,jstmt()]}
+            jp=saved
+        }
+        var init=null var cond=["lit","Z",1] var step=null
+        if not jat(";") {init=jsimple(True)} jexpect(";")
+        if not jat(";") {cond=jexpr(1)} jexpect(";")
+        if not jat(")") {step=jsimple(False)} jexpect(")")
+        return ["for",init,cond,step,jstmt()]
+    }
+    if jeat("synchronized") {jexpect("(") var lock=jexpr(1) jexpect(")") return ["synchronized",lock,jstmt()]}
+    if jeat("throw") {var ex=jexpr(1) jexpect(";") return ["throw",ex]}
+    if jeat("try") {
+        var body=jstmt() var catches=[]
+        while jeat("catch") {jexpect("(") var t=jtype() var name=jid() jexpect(")") catches.push([t,name,jstmt()])}
+        var cleanup=null if jeat("finally") {cleanup=jstmt()}
+        if len(catches)==0 and cleanup==null {jerr("try requires catch or finally")}
+        return ["try",body,catches,cleanup]
+    }
+    if jeat("return") {var e=null if not jat(";") {e=jexpr(1)} jexpect(";") return ["return",e]}
+    if jeat("break") {jexpect(";") return ["break"]}
+    if jeat("continue") {jexpect(";") return ["continue"]}
+    var s=jsimple(True) jexpect(";") return s
+}
+func jannotationValue() {
+    if jeat("{") {
+        var values=[] if not jat("}") {values.push(jannotationValue()) while jeat(",") {if jat("}") {break} values.push(jannotationValue())}}
+        jexpect("}") return ["array",values]
+    }
+    if jat("@") {return ["annotation",jannotation()]}
+    var e=jexpr(1)
+    if e[0]=="lit" {return ["literal",e[1],e[2]]}
+    if e[0]=="member" and e[1][0]=="var" {
+        if e[2]=="class" {return ["class","L"+jresolve(e[1][1])+";"]}
+        return ["enum","L"+jresolve(e[1][1])+";",e[2]]
+    }
+    jerr("unsupported annotation value")
+}
+func jannotation() {
+    jexpect("@") var name="L"+jresolve(jqualified())+";" var values=[]
+    if jeat("(") {
+        if not jat(")") {
+            while True {
+                var key="value" if jtok()[0]=="id" and jlook(1)=="=" {key=jid() jexpect("=")}
+                values.push([key,jannotationValue()]) if not jeat(",") {break}
+            }
+        }
+        jexpect(")")
+    }
+    return [name,values]
+}
+func jmods() {
+    var acc=0 JAnnotations=[]
+    while True {
+        if jat("@") and jlook(1)!="interface" {JAnnotations.push(jannotation()) continue}
+        if not ["public","private","protected","static","final","abstract","synchronized","native"].contains(jpeek()) {break}
+        var flags={"public":1,"private":2,"protected":4,"static":8,"final":16,"abstract":1024,"synchronized":32,"native":256}
+        var m=jtake()[1] if (acc&flags[m])!=0 {jerr("duplicate modifier")} acc=acc|flags[m]
+    }
+    return acc
+}
+func jparams() {
+    var p=[] jexpect("(")
+    if not jat(")") {
+        var ty=jtype() p.push([ty,jid()])
+        while jeat(",") {ty=jtype() p.push([ty,jid()])}
+    }
+    jexpect(")") return p
+}
+func jparse(s,p) {
+    jt=jlex(s) jp=0 jsource=p jpackage="" jimports={}
+    if jeat("package") {jpackage=jqualified() jexpect(";")}
+    while jeat("import") {var n=jqualified() jexpect(";") var parts=n.split("/") jimports[parts[len(parts)-1]]=n}
+    var cls=[]
+    while not jat("<eof>") {
+        var flags=jmods() var anns=JAnnotations var annType=jeat("@") var iface=jeat("interface")
+        if annType and not iface {jerr("expected annotation interface")}
+        if annType {flags=flags|8192}
+        if not iface {jexpect("class")} else {flags=flags|1536}
+        var name=jid() JTypeVars={} var typeparams=jgparams()
+        var full=jresolve(name) var fields=[] var methods=[] var parent="java/lang/Object" var interfaces=[] if annType {interfaces.push("java/lang/annotation/Annotation")}
+        if iface {
+            if jeat("extends") {interfaces.push(jresolve(jqualified())) while jeat(",") {interfaces.push(jresolve(jqualified()))}}
+        } else {
+            if jeat("extends") {parent=jresolve(jqualified())}
+            if jeat("implements") {interfaces.push(jresolve(jqualified())) while jeat(",") {interfaces.push(jresolve(jqualified()))}}
+        }
+        jexpect("{")
+        while not jeat("}") {
+            var m=jmods() var memberAnns=JAnnotations var ty=null var mn=null var methodvars=jgparams()
+            if jat(name) and jlook(1)=="(" {jtake() ty="V" mn="<init>"}
+            else {ty=jtype() mn=jid()}
+            if jat("(") {
+                var ps=jparams() var body=null
+                if jeat("throws") {jqualified() while jeat(",") {jqualified()}}
+                if iface {m=m|1025}
+                var defaultVal=null if annType and jeat("default") {defaultVal=jannotationValue()}
+                if jeat(";") {if (m&1280)==0 {jerr("missing method body")}}
+                else {if (m&1280)!=0 {jerr("abstract or native method body")} body=jstmt() if body[0]!="block" {jerr("method body must be a block")}}
+                methods.push({"name":mn,"ret":ty,"params":ps,"flags":m,"body":body,"typeparams":methodvars,"annotations":memberAnns,"annotationDefault":defaultVal})
+                for tv in methodvars {JTypeVars[tv]=null}
+            } else {
+                if ty=="V" {jerr("void field")}
+                var init=null if jeat("=") {init=jexpr(1)}
+                jexpect(";") fields.push({"name":mn,"type":ty,"flags":m,"init":init,"annotations":memberAnns})
+            }
+        }
+        cls.push({"name":full,"flags":flags,"fields":fields,"methods":methods,"pkg":jpackage,"imports":jimports,"parent":parent,"interfaces":interfaces,"typeparams":typeparams,"annotations":anns})
+    }
+    return cls
+}

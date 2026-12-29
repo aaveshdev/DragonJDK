@@ -1,0 +1,215 @@
+import "net"
+import "file"
+import "os"
+import "path"
+func jfail(msg) {raise msg}
+func jappend(a,b) {for x in b {a.push(x)}}
+func jbyte(a,n) {a.push(n & 255)}
+func jshort(a,n) {jbyte(a,n>>8) jbyte(a,n)}
+func jint(a,n) {jshort(a,n>>16) jshort(a,n)}
+func ji32(n) {n=n & 4294967295 if n>=2147483648 {n=n-4294967296} return n}
+func ji16(n) {if n>=32768 {return n-65536} return n}
+func ji8(n) {if n>=128 {return n-256} return n}
+func jchar(v) {return typeof(v)=="string"}
+func jmkdir(p) {
+    if p=="" or p=="." or file.is_dir(p) {return null}
+    var parent=path.dirname(p)
+    if parent!=p {jmkdir(parent)}
+    if not file.mkdir(p) {jfail("cannot create directory "+p)}
+}
+func jwrite(p,b) {jmkdir(path.dirname(p)) if not file.write_bytes(p,b) {jfail("cannot write "+p)}}
+func jread(p) {var b=file.read_bytes(p) if b==null {jfail("cannot read "+p)} return b}
+func jutf(s) {
+    var a=[]
+    for c in s {
+        var u=ord(c)
+        if u==0 {jfail("NUL strings are unsupported")}
+        if u>65535 {
+            var v=u-65536
+            var h=55296+(v>>10) var l=56320+(v & 1023)
+            for k in [h,l] {jbyte(a,224 | (k>>12)) jbyte(a,128 | ((k>>6)&63)) jbyte(a,128 | (k&63))}
+        } elif u<128 {jbyte(a,u)}
+        elif u<2048 {jbyte(a,192|(u>>6)) jbyte(a,128|(u&63))}
+        else {jbyte(a,224|(u>>12)) jbyte(a,128|((u>>6)&63)) jbyte(a,128|(u&63))}
+    }
+    return a
+}
+func jdecode(a) {
+    var i=0 var s="" var pending=-1
+    while i<len(a) {
+        var u=a[i] i=i+1
+        if u>=192 and u<224 {
+            if i>=len(a) or (a[i]&192)!=128 {jfail("invalid modified UTF-8")}
+            u=((u&31)<<6)|(a[i]&63) i=i+1
+        } elif u>=224 and u<240 {
+            if i+1>=len(a) or (a[i]&192)!=128 or (a[i+1]&192)!=128 {jfail("invalid modified UTF-8")}
+            u=((u&15)<<12)|((a[i]&63)<<6)|(a[i+1]&63) i=i+2
+        } elif u>=128 {jfail("invalid modified UTF-8")}
+        if u==0 {jfail("NUL strings are unsupported")}
+        if pending>=0 {
+            if u<56320 or u>57343 {jfail("invalid UTF-16 surrogate")}
+            s=s+chr(65536+((pending-55296)<<10)+(u-56320)) pending=-1
+        } elif u>=55296 and u<=56319 {pending=u}
+        elif u>=56320 and u<=57343 {jfail("unpaired surrogate")}
+        else {s=s+chr(u)}
+    }
+    if pending>=0 {jfail("unpaired surrogate")}
+    return s
+}
+func jtypeRef(t) {return t.starts_with("L") or t.starts_with("T") or t.starts_with("[") or t=="null"}
+func jnumeric(t) {return t=="I" or t=="C" or t=="B" or t=="S" or t=="J" or t=="D" or t=="F"}
+func jtypeOK(a,b) {
+    if a.starts_with("T") {return a==b or b=="null"}
+    if b.starts_with("T") {return a==b or a=="Ljava/lang/Object;"}
+    if a.starts_with("L") and b.starts_with("L") {
+        var ga=jtypeArgs(a) var gb=jtypeArgs(b)
+        if len(ga)>0 and len(gb)>0 and str(ga)!=str(gb) {return False}
+    }
+    return a==b or (a=="I" and ["B","S","C"].contains(b)) or (a=="S" and b=="B") or (a=="J" and ["I","B","S","C"].contains(b)) or (a=="F" and ["I","B","S","C","J"].contains(b)) or (a=="D" and jnumeric(b)) or (jtypeRef(a) and b=="null") or (a=="Ljava/lang/Object;" and jtypeRef(b)) or (a.starts_with("L") and b.starts_with("L") and csubclass(jclassOf(b),jclassOf(a))) or (a.starts_with("[") and b.starts_with("[") and jtypeRef(a.substring(1,len(a))) and jtypeRef(b.substring(1,len(b))) and jtypeOK(a.substring(1,len(a)),b.substring(1,len(b))))
+}
+func jerase(t) {
+    if t.starts_with("[") {return "["+jerase(t.substring(1,len(t)))}
+    if t.starts_with("T") {return "Ljava/lang/Object;"}
+    if t.starts_with("L") {var k=t.index_of("<") if k>=0 {return t.substring(0,k)+";"}}
+    return t
+}
+func jclassOf(t) {t=jerase(t) if t.starts_with("L") {return t.substring(1,len(t)-1)} return t}
+func jsigType(r) {
+    var start=r[1] var s=r[0]
+    while r[1]<len(s) and s[r[1]]=="[" {r[1]=r[1]+1}
+    if r[1]>=len(s) {jfail("invalid signature")}
+    var t=s[r[1]] r[1]=r[1]+1
+    if t=="T" or t=="L" {
+        var depth=0 var closed=False
+        while r[1]<len(s) {
+            var ch=s[r[1]] r[1]=r[1]+1
+            if ch=="<" {depth=depth+1} elif ch==">" {depth=depth-1}
+            elif ch==";" and depth==0 {closed=True break}
+        }
+        if not closed {jfail("invalid class signature")}
+    } elif t=="+" or t=="-" {jsigType(r)}
+    elif not ["I","B","C","S","Z","J","D","F","V","*"].contains(t) {jfail("invalid signature type")}
+    return s.substring(start,r[1])
+}
+func jtypeArgs(t) {
+    var args=[] var k=t.index_of("<")
+    if k<0 {return args}
+    var r=[t,k+1]
+    while r[1]<len(t) and t[r[1]]!=">" {args.push(jsigType(r))}
+    return args
+}
+func jsubst(t,bindings) {
+    if t.starts_with("[") {return "["+jsubst(t.substring(1,len(t)),bindings)}
+    if t.starts_with("T") {var found=bindings[t.substring(1,len(t)-1)] return found==null?"Ljava/lang/Object;":found}
+    var k=t.index_of("<")
+    if k<0 {return t}
+    var r=t.substring(0,k+1)
+    for a in jtypeArgs(t) {r=r+jsubst(a,bindings)}
+    return r+">;"
+}
+func jsigParams(r) {
+    var names=[] var sig=r[0]
+    if r[1]>=len(sig) or sig[r[1]]!="<" {return names}
+    r[1]=r[1]+1
+    while r[1]<len(sig) and sig[r[1]]!=">" {
+        var start=r[1] while r[1]<len(sig) and sig[r[1]]!=":" {r[1]=r[1]+1}
+        if r[1]>=len(sig) {jfail("invalid type parameter signature")}
+        names.push(sig.substring(start,r[1])) r[1]=r[1]+1
+        if sig[r[1]]!=":" {jsigType(r)}
+        while r[1]<len(sig) and sig[r[1]]==":" {r[1]=r[1]+1 jsigType(r)}
+    }
+    r[1]=r[1]+1 return names
+}
+func jsigMethod(signature) {
+    var r=[signature,0] var vars=jsigParams(r)
+    if signature[r[1]]!="(" {jfail("invalid generic method signature")}
+    r[1]=r[1]+1 var params=[]
+    while r[1]<len(signature) and signature[r[1]]!=")" {params.push(jsigType(r))}
+    r[1]=r[1]+1 return [params,jsigType(r),vars]
+}
+func jsigPrefix(names) {
+    if names==null or len(names)==0 {return ""}
+    var s="<" for n in names {s=s+n+":Ljava/lang/Object;"} return s+">"
+}
+
+func jdescParts(s) {
+    if not s.starts_with("(") {jfail("invalid method descriptor")}
+    var i=1 var types=[]
+    while i<len(s) and s[i]!=")" {
+        var start=i
+        while i<len(s) and s[i]=="[" {i=i+1}
+        if i>=len(s) {jfail("invalid descriptor")}
+        if s[i]=="L" {while i<len(s) and s[i]!=";" {i=i+1}}
+        if i>=len(s) {jfail("invalid descriptor")}
+        i=i+1 types.push(s.substring(start,i))
+    }
+    if i>=len(s)-1 {jfail("invalid descriptor")}
+    return [types,s.substring(i+1,len(s))]
+}
+func jdefault(t) {if jtypeRef(t) {return null} if t=="J" or t=="D" or t=="F" {return {"wide":t,"value":0}} return 0}
+
+// Builtin hierarchy shared by the compiler and execution engine.
+func jbuiltinParent(n) {
+    var parents={"java/lang/Thread":"java/lang/Object","java/lang/IllegalThreadStateException":"java/lang/IllegalArgumentException","java/lang/IllegalMonitorStateException":"java/lang/RuntimeException","java/lang/Throwable":"java/lang/Object","java/lang/Exception":"java/lang/Throwable","java/lang/RuntimeException":"java/lang/Exception","java/lang/ArithmeticException":"java/lang/RuntimeException","java/lang/NullPointerException":"java/lang/RuntimeException","java/lang/IllegalArgumentException":"java/lang/RuntimeException","java/lang/NumberFormatException":"java/lang/IllegalArgumentException","java/lang/IndexOutOfBoundsException":"java/lang/RuntimeException","java/lang/ArrayIndexOutOfBoundsException":"java/lang/IndexOutOfBoundsException","java/lang/NegativeArraySizeException":"java/lang/RuntimeException","java/lang/ClassCastException":"java/lang/RuntimeException","java/lang/IllegalStateException":"java/lang/RuntimeException","java/lang/ArrayStoreException":"java/lang/RuntimeException","java/lang/StringIndexOutOfBoundsException":"java/lang/IndexOutOfBoundsException","java/util/NoSuchElementException":"java/lang/RuntimeException","java/util/ConcurrentModificationException":"java/lang/RuntimeException","java/util/ArrayList":"java/lang/Object","java/util/HashMap":"java/lang/Object","java/util/LinkedHashMap":"java/util/HashMap","java/util/List":"java/lang/Object","java/util/Collection":"java/lang/Object","java/util/Map":"java/lang/Object","java/util/Iterator":"java/lang/Object","java/lang/Iterable":"java/lang/Object","java/lang/CharSequence":"java/lang/Object","java/util/Objects":"java/lang/Object","dragonjdk/internal/ListIterator":"java/lang/Object"}
+    if parents[n]!=null {return parents[n]}
+    if jfunctional(n)!=null or junboxType(n)!=null or n=="java/lang/Class" or n=="java/lang/reflect/Method" or n=="java/lang/annotation/Annotation" or n=="java/lang/Deprecated" or n=="java/lang/Override" or n=="java/lang/SuppressWarnings" {return "java/lang/Object"}
+    if ["java/lang/String","java/lang/StringBuilder","java/lang/System","java/lang/Math","java/lang/Integer","java/lang/Long","java/lang/Double","java/lang/Float","java/io/PrintStream","java/util/Arrays"].contains(n) {return "java/lang/Object"}
+    return null
+}
+func jexception(n) {
+    while n!=null {if n=="java/lang/Throwable" {return True} n=jbuiltinParent(n)}
+    return False
+}
+
+func jbuiltinInterfaces(n) {
+    if n=="java/lang/Thread" {return ["java/lang/Runnable"]}
+    if n=="java/lang/String" {return ["java/lang/CharSequence"]}
+    if n=="java/util/ArrayList" {return ["java/util/List"]}
+    if n=="java/util/List" {return ["java/util/Collection"]}
+    if n=="java/util/Collection" {return ["java/lang/Iterable"]}
+    if n=="java/util/HashMap" {return ["java/util/Map"]}
+    if n=="dragonjdk/internal/ListIterator" {return ["java/util/Iterator"]}
+    return []
+}
+func jinterface(n) {return n=="java/lang/annotation/Annotation" or jfunctional(n)!=null or ["java/util/List","java/util/Collection","java/util/Map","java/util/Iterator","java/lang/Iterable"].contains(n)}
+
+// IEEE 754 binary32 conversion; no foreign compiler or float packing dependency.
+func jf32Round(sig,shift) {
+    if shift<=0 {return sig<<(-shift)}
+    if shift>=54 {return 0}
+    var q=sig>>shift var rest=sig&((1<<shift)-1) var half=1<<(shift-1)
+    if rest>half or (rest==half and (q&1)!=0) {q=q+1}
+    return q
+}
+func jf32Bits(value) {
+    var b=net.f64_bytes(value)
+    var hi=(b[0]<<24)|(b[1]<<16)|(b[2]<<8)|b[3]
+    var lo=(b[4]<<24)|(b[5]<<16)|(b[6]<<8)|b[7]
+    var sign=hi&2147483648 var exp=(hi>>20)&2047 var sig=((hi&1048575)<<32)|lo
+    if exp==2047 {return sign|2139095040|(sig==0?0:4194304)}
+    if exp==0 {return sign}
+    var e=exp-1023
+    if e>127 {return sign|2139095040}
+    sig=sig|4503599627370496
+    if e< -126 {return sign|jf32Round(sig,-e-97)}
+    var q=jf32Round(sig,29)
+    if q==16777216 {e=e+1 q=q>>1}
+    if e>127 {return sign|2139095040}
+    return sign|((e+127)<<23)|(q&8388607)
+}
+func jf32From(bits) {
+    var sign=(bits&2147483648)!=0?128:0
+    var exp=(bits>>23)&255 var sig=bits&8388607
+    if exp==0 and sig==0 {return net.f64_from([sign,0,0,0,0,0,0,0])}
+    if exp==255 {var b=[sign|127,240|(sig==0?0:8),0,0,0,0,0,0] return net.f64_from(b)}
+    var e=exp-127
+    if exp==0 {e=-126 while sig<8388608 {sig=sig<<1 e=e-1}}
+    var de=e+1023 var fraction=(sig&8388607)<<29
+    var hi=(sign<<24)|(de<<20)|(fraction>>32)
+    var out=[] jint(out,hi) jint(out,fraction) return net.f64_from(out)
+}
+
+func jfunctional(n) {
+    var signatures={"java/lang/Runnable":["run","()V"],"java/util/function/IntUnaryOperator":["applyAsInt","(I)I"],"java/util/function/IntBinaryOperator":["applyAsInt","(II)I"],"java/util/function/IntSupplier":["getAsInt","()I"],"java/util/function/IntConsumer":["accept","(I)V"],"java/util/function/Supplier":["get","()Ljava/lang/Object;"],"java/util/function/Function":["apply","(Ljava/lang/Object;)Ljava/lang/Object;"],"java/util/function/Consumer":["accept","(Ljava/lang/Object;)V"],"java/util/function/Predicate":["test","(Ljava/lang/Object;)Z"]}
+    return signatures[n]
+}

@@ -1,0 +1,108 @@
+// Standalone JVM-image compiler. Classfiles are verified at build time and
+// embedded into a native Dragon launcher. No Java installation, JAR, or
+// external Dragon runtime is needed to START the resulting executable.
+// It still interprets Java bytecode using DragonJDK's own compiled VM.
+import "os"
+import "file"
+import "path"
+func jexeHex(a) {
+    var digits="0123456789abcdef" var s=""
+    for n in a {s=s+digits[(n>>4)&15]+digits[n&15]}
+    return s
+}
+func jexeLiteral(s) {return "jdecode(imageBytes(\""+jexeHex(jutf(s))+"\"))"}
+// The compiler to use: DRAGON_HOME, then the folder install.sh uses, then PATH.
+func jexeCompiler() {
+    var windows=os.family()=="windows" var name=windows?"dragon.exe":"dragon" var dirs=[]
+    var home=os.getenv("DRAGON_HOME")
+    if home!=null and home!="" {dirs.push(home) dirs.push(path.join(home,"bin"))}
+    var user=os.getenv(windows?"USERPROFILE":"HOME")
+    if user!=null and user!="" {dirs.push(path.join(user,".dragon"))}
+    var search=os.getenv("PATH")
+    if search!=null {for d in search.split(windows?";":":") {if d!="" {dirs.push(d)}}}
+    for d in dirs {
+        var p=path.join(d,name)
+        if file.exists(p) and not file.is_dir(p) {return p}
+    }
+    jfail("Dragon was not found: install it, set DRAGON_HOME or pass --dragon /path/to/dragon")
+}
+func jexe(args) {
+    var native=False var main0="" var output="" var target="" var jarfile="" var files=[] var dragon="" var runtime="" var i=0
+    while i<len(args) {
+        var arg=args[i]
+        if arg=="--native" {native=True}
+        elif ["--main","-o","--target","--jar","--dragon","--runtime"].contains(arg) {
+            i=i+1 if i>=len(args) {jfail("missing argument for "+arg)}
+            var value=args[i]
+            if arg=="--main" {main0=value}
+            elif arg=="-o" {output=value}
+            elif arg=="--target" {target=value}
+            elif arg=="--jar" {jarfile=value}
+            elif arg=="--dragon" {dragon=value}
+            else {runtime=value}
+        } elif arg.ends_with(".java") {files.push(arg)}
+        else {jfail("unsupported jexe option "+arg)}
+        i=i+1
+    }
+    if native and jarfile!="" {jfail("--native requires Java source")}
+    if output=="" {jfail("jexe requires -o output")}
+    if (jarfile=="")== (len(files)==0) {jfail("provide Java sources OR --jar")}
+    if target=="" {target=os.family()=="windows"?"windows-x64":os.arch()=="aarch64"?"linux-arm64":"linux-x64"}
+    if not ["linux-x64","linux-arm64","windows-x64"].contains(target) {jfail("unsupported executable target "+target)}
+    if dragon=="" {dragon=jexeCompiler()}
+    dragon=os.realpath(dragon)
+    if dragon==null {jfail("Dragon compiler not found")}
+    // The compiler finds its own files from where it is.
+    os.setenv("DRAGON_HOME","")
+    if runtime=="" {runtime=path.join(path.dirname(os.exe()),"runtime")}
+    if not native and not file.is_dir(runtime) {jfail("runtime source directory missing; use --runtime")}
+    var entries={}
+    if jarfile!="" {
+        var zi=zread(jread(jarfile))
+        if main0=="" {main0=manifestMain(zi)}
+        for n in zi.keys() {if n.ends_with(".class") {entries[n]=zi[n]}}
+    } else {
+        if main0=="" {jfail("source mode requires --main fully.qualified.Class")}
+        var classes=compileJavaBytes(files,["."])
+        for n in classes.keys() {entries[n+".class"]=classes[n]}
+    }
+    var mainName=main0.replace(".","/")
+    vname(mainName)
+    if entries[mainName+".class"]==null {jfail("main class missing from executable image")}
+    for n in entries.keys() {var c=readClass(entries[n]) qclass(c) if n!=c["name"]+".class" {jfail("class filename mismatch")}}
+    var mc=readClass(entries[mainName+".class"])
+    var mm=mc["methods"]["main([Ljava/lang/String;)V"]
+    if mm==null or (mm["flags"]&9)!=9 {jfail("public static void main(String[] args) not found")}
+    var nativeCode=""
+    if native {if len(entries.keys())!=1 {jnFail("exactly one class required")} nativeCode=jnSource(JC[mainName])}
+    var dir=os.private_dir() var written=[]
+    var modules=["common","parser","compiler","classfile","deflate","jars","verify","jit","threads","reflect","jni","devtools","vm"]
+    var err=null
+    try {
+        var code=nativeCode
+        if not native {
+        for m in modules {
+            var f=path.join(dir,m+".dgn")
+            var content=file.read_all(path.join(runtime,m+".dgn"))
+            if content==null {jfail("missing runtime module "+m)}
+            written.push(f)
+            if not file.write(f,content) {jfail("cannot stage runtime")}
+            code=code+"import \""+m+"\" as *\n"
+        }
+        code=code+"func imageBytes(s) {var a=[] var i=0 while i<len(s) {var h=ord(s[i]) var l=ord(s[i+1]) a.push((h>=97?h-87:h-48)*16+(l>=97?l-87:l-48)) i=i+2} return a}\n"
+        code=code+"func embeddedClasses() {\nvar entries={}\n"
+        for name in entries.keys() {
+            code=code+"entries["+jexeLiteral(name)+"]=imageBytes(\""+jexeHex(entries[name])+"\")\n"
+        }
+        code=code+"return entries\n}\ntry { runJava("+jexeLiteral(main0)+",argv,[],[embeddedClasses()]) jvJoinAll() jitFinish() jniFinish() } catch(e) { if vcontext()[\"thrown\"]!=null { var ex=vcontext()[\"thrown\"] showln(\"Exception: \"+ex[\"class\"].replace(\"/\",\".\")+(ex[\"message\"]==null?\"\":\": \"+ex[\"message\"])) } else {showln(\"DragonJDK: \"+str(e))} exit(1) }\n"
+        }
+        var source=path.join(dir,"launcher.dgn") written.push(source)
+        if not file.write(source,code) {jfail("cannot write launcher")}
+        var rc=os.run_image(dragon,["--generic","-c",source,"--target",target,"-o",output])
+        if rc!=0 {jfail("native executable build failed")}
+    } catch(e) {err=e}
+    for f in written {file.delete(f)}
+    file.rmdir(dir)
+    if err!=null {jfail(str(err))}
+    showln("Built standalone Java executable: "+output+" ("+target+(native?", direct AOT; no JVM)":", embedded DragonJDK VM)"))
+}

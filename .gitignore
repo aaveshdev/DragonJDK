@@ -1,0 +1,7 @@
+/bin/
+/dist/
+/release/
+/out/
+/boot/
+*.class
+__pycache__/

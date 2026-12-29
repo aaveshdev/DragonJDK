@@ -1,0 +1,129 @@
+func vskipAnnotationValue(r) {
+    var tag=ru(r,1)
+    if [66,67,68,70,73,74,83,90,115,99].contains(tag) {ru(r,2)}
+    elif tag==101 {ru(r,2) ru(r,2)}
+    elif tag==64 {vskipAnnotation(r)}
+    elif tag==91 {var n=ru(r,2) while n>0 {vskipAnnotationValue(r) n=n-1}}
+    else {jfail("invalid annotation element")}
+}
+func vskipAnnotation(r) {
+    var type0=ru(r,2) var n=ru(r,2)
+    while n>0 {ru(r,2) vskipAnnotationValue(r) n=n-1}
+    return type0
+}
+func vhasAnnotation(c,attrs,annotation) {
+    var data=attrs["RuntimeVisibleAnnotations"] if data==null {return False}
+    var r=[data,0] var n=ru(r,2)
+    while n>0 {if rutf(c["cp"],vskipAnnotation(r))=="L"+annotation+";" {return True} n=n-1}
+    return False
+}
+// Selected object wrappers and class/method reflection operations.
+var VClassObjects={} var VBoxCache={}
+func jwrapper(t) {
+    var map0={"I":"Integer","J":"Long","D":"Double","F":"Float","Z":"Boolean","C":"Character","B":"Byte","S":"Short"}
+    if map0[t]==null {return null}
+    return "java/lang/"+map0[t]
+}
+func junboxType(n) {
+    for t in ["I","J","D","F","Z","C","B","S"] {if n==jwrapper(t) {return t}}
+    return null
+}
+func jvalueMethod(t) {return {"I":"intValue","J":"longValue","D":"doubleValue","F":"floatValue","Z":"booleanValue","C":"charValue","B":"byteValue","S":"shortValue"}[t]}
+func vbox(t,v) {
+    var owner=jwrapper(t) if owner==null {return v}
+    var key=null
+    if t=="Z" or (["I","B","S"].contains(t) and v>=-128 and v<=127) or (t=="C" and v<=127) {key=t+":"+str(v)}
+    if key!=null and VBoxCache[key]!=null {return VBoxCache[key]}
+    var obj={"class":owner,"boxed":v,"boxType":t,"fields":{}}
+    if key!=null {VBoxCache[key]=obj}
+    return obj
+}
+func vwrapperAPI(owner,n,d,recv,args) {
+    var t=junboxType(owner) if t==null {return [False,null]}
+    if n=="valueOf" and d=="("+t+")L"+owner+";" {return [True,vbox(t,args[0])]}
+    if n==jvalueMethod(t) and d=="()"+t {return [True,vnull(recv)["boxed"]]}
+    if n=="toString" and d=="()Ljava/lang/String;" {return [True,vtext(vnull(recv)["boxed"],t)]}
+    if n=="equals" and d=="(Ljava/lang/Object;)Z" {
+        var other=args[0] if typeof(other)!="map" or other["class"]!=owner {return [True,0]}
+        var a=recv["boxed"] var b=other["boxed"]
+        if t=="J" {return [True,vlong(a)==vlong(b)?1:0]}
+        if t=="F" {var x=vfloat(a) var y=vfloat(b) return [True,(x!=x and y!=y) or jf32Bits(x)==jf32Bits(y)?1:0]}
+        if t=="D" {var x2=vdouble(a) var y2=vdouble(b) return [True,(x2!=x2 and y2!=y2) or str(net.f64_bytes(x2))==str(net.f64_bytes(y2))?1:0]}
+        return [True,a==b?1:0]
+    }
+    return [False,null]
+}
+func vclassObject(name) {
+    var old=VClassObjects[name] if old!=null {return old}
+    var obj={"class":"java/lang/Class","represented":name,"fields":{}}
+    VClassObjects[name]=obj return obj
+}
+func vprimitiveName(n) {return {"I":"int","J":"long","D":"double","F":"float","Z":"boolean","B":"byte","C":"char","S":"short","V":"void"}[n]}
+func vreflectMethod(c,m) {return {"class":"java/lang/reflect/Method","declaring":c["name"],"method":m,"fields":{}}}
+func vreflectClass(name) {
+    if name.starts_with("[") or vprimitiveName(name)!=null or name=="java/lang/Object" or jbuiltinParent(name)!=null {return null}
+    return vload(name)
+}
+func vreflectAPI(owner,n,d,recv,args) {
+    if owner=="java/lang/Object" and n=="getClass" and d=="()Ljava/lang/Class;" {return [True,vclassObject(vclassOf(vnull(recv)))]}
+    if owner=="java/lang/Class" {
+        if n=="forName" and d=="(Ljava/lang/String;)Ljava/lang/Class;" {
+            var name=vnull(args[0]).replace(".","/")
+            var c=vreflectClass(name) if c!=null {vinitialize(c)}
+            return [True,vclassObject(name)]
+        }
+        var name=recv["represented"] var primitive=vprimitiveName(name)
+        if n=="getName" and d=="()Ljava/lang/String;" {return [True,primitive!=null?primitive:name.replace("/",".")]}
+        if n=="getSimpleName" and d=="()Ljava/lang/String;" {var parts=name.split("/") return [True,primitive!=null?primitive:parts[len(parts)-1]]}
+        if n=="isPrimitive" and d=="()Z" {return [True,primitive!=null?1:0]}
+        if n=="isArray" and d=="()Z" {return [True,name.starts_with("[")?1:0]}
+        if n=="isAnnotation" and d=="()Z" {var c=vreflectClass(name) return [True,c!=null and (c["flags"]&8192)!=0?1:0]}
+        if n=="isAnnotationPresent" and d=="(Ljava/lang/Class;)Z" {var c=vreflectClass(name) return [True,c!=null and vhasAnnotation(c,c["attrs"],args[0]["represented"])?1:0]}
+        if n=="isInterface" and d=="()Z" {
+            var c=vreflectClass(name)
+            return [True,jinterface(name) or (c!=null and (c["flags"]&512)!=0)?1:0]
+        }
+        if n=="getSuperclass" and d=="()Ljava/lang/Class;" {
+            var c=vreflectClass(name) var parent=c==null?jbuiltinParent(name):c["parent"]
+            if name.starts_with("[") {parent="java/lang/Object"}
+            if primitive!=null or jinterface(name) or (c!=null and (c["flags"]&512)!=0) {parent=null}
+            return [True,parent==null?null:vclassObject(parent)]
+        }
+        if n=="isInstance" and d=="(Ljava/lang/Object;)Z" {return [True,args[0]!=null and vsubclass(vclassOf(args[0]),name)?1:0]}
+        if n=="isAssignableFrom" and d=="(Ljava/lang/Class;)Z" {return [True,vsubclass(vnull(args[0])["represented"],name)?1:0]}
+        if n=="getDeclaredMethods" and d=="()[Ljava/lang/reflect/Method;" {
+            var c=vreflectClass(name) var methods=[]
+            if c!=null {for key in c["methods"].keys() {var m=c["methods"][key] if not m["name"].starts_with("<") {methods.push(vreflectMethod(c,m))}}}
+            return [True,vnewArray("[Ljava/lang/reflect/Method;",methods)]
+        }
+        if n=="getDeclaredMethod" and d=="(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;" {
+            var c=vreflectClass(name) var ts=[]
+            if args[1]!=null {for cls in varrayData(args[1]) {var t=vnull(cls)["represented"] ts.push(t.starts_with("[") or vprimitiveName(t)!=null?t:"L"+t+";")}}
+            if c!=null {for key in c["methods"].keys() {var m=c["methods"][key] if m["name"]==args[0] and str(jdescParts(m["desc"])[0])==str(ts) {return [True,vreflectMethod(c,m)]}}}
+            jfail("NoSuchMethodException: "+name+"."+args[0])
+        }
+    }
+    if owner=="java/lang/reflect/Method" {
+        var m=vnull(recv)["method"] var parts=jdescParts(m["desc"])
+        if n=="isAnnotationPresent" and d=="(Ljava/lang/Class;)Z" {return [True,vhasAnnotation(vload(recv["declaring"]),m["attrs"],args[0]["represented"])?1:0]}
+        if n=="getName" and d=="()Ljava/lang/String;" {return [True,m["name"]]}
+        if n=="getModifiers" and d=="()I" {return [True,m["flags"]]}
+        if n=="getReturnType" and d=="()Ljava/lang/Class;" {return [True,vclassObject(jclassOf(parts[1]))]}
+        if n=="getParameterTypes" and d=="()[Ljava/lang/Class;" {var arr=[] for t in parts[0] {arr.push(vclassObject(jclassOf(t)))} return [True,vnewArray("[Ljava/lang/Class;",arr)]}
+        if n=="invoke" and d=="(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;" {
+            if (m["flags"]&1)==0 {jfail("reflective invocation requires public method")}
+            var stat=(m["flags"]&8)!=0 var input=args[1]==null?[]:varrayData(args[1]) var actual=[]
+            if len(input)!=len(parts[0]) {vthrow("IllegalArgumentException","argument count")}
+            var i=0
+            for t in parts[0] {
+                var v=input[i]
+                if not jtypeRef(t) {if typeof(v)!="map" or v["boxType"]!=t {vthrow("IllegalArgumentException","argument type")} v=v["boxed"]}
+                elif v!=null and not vsubclass(vclassOf(v),jclassOf(t)) {vthrow("IllegalArgumentException","argument type")}
+                actual.push(v) i=i+1
+            }
+            var result=vinvoke(recv["declaring"],m["name"],m["desc"],args[0],actual,stat?184:182)
+            return [True,parts[1]=="V"?null:jtypeRef(parts[1])?result:vbox(parts[1],result)]
+        }
+    }
+    return [False,null]
+}

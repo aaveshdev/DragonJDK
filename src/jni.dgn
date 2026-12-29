@@ -1,0 +1,89 @@
+// Restricted JNI ABI bridge for trusted static primitive-only native methods.
+// Linux x86-64; supports JNI name lookup and GetVersion/ExceptionCheck.
+// It intentionally does not claim a complete JNIEnv or Java object handles.
+import "ffi"
+import "hw"
+var JNILibs=[] var JNIEnvPtr=0 var JNITable=0 var JNIStubPage=0 var JNICrt=null var JNIClasses={}
+func jniMangle(name) {
+    var s=""
+    for u in vutf16(name) {
+        if u>=48 and u<=57 or u>=65 and u<=90 or u>=97 and u<=122 {s=s+chr(u)}
+        elif u==47 {s=s+"_"}
+        elif u==95 {s=s+"_1"}
+        elif u==59 {s=s+"_2"}
+        elif u==91 {s=s+"_3"}
+        else {
+            var hex="0123456789abcdef" s=s+"_0"+hex[(u>>12)&15]+hex[(u>>8)&15]+hex[(u>>4)&15]+hex[u&15]
+        }
+    }
+    return s
+}
+func jniPrepare() {
+    if JNIEnvPtr!=0 {return null}
+    if os.name()!="linux" or os.arch()!="x86_64" {jfail("JNI primitive bridge available only on Linux x86-64")}
+    JNICrt=ffi.loadlib("libc.so.6")
+    ffi.def(JNICrt,"mmap","ptr",["ptr","size_t","int","int","int","long"])
+    ffi.def(JNICrt,"mprotect","int",["ptr","size_t","int"])
+    ffi.def(JNICrt,"munmap","int",["ptr","size_t"])
+    JNIStubPage=ffi.call(JNICrt,"mmap",0,4096,3,34,-1,0)
+    if JNIStubPage==null or JNIStubPage==0 or JNIStubPage==-1 {jfail("JNI stub allocation failed")}
+    // GetVersion returns JNI_VERSION_1_8. ExceptionCheck is always false
+    // because this bridge does not permit native Java exception creation.
+    var code=[184,8,0,1,0,195,49,192,195] var i=0
+    for b in code {hw.poke8(JNIStubPage+i,b) i=i+1}
+    if ffi.call(JNICrt,"mprotect",JNIStubPage,4096,5)!=0 {jfail("JNI executable protection failed")}
+    JNITable=hw.alloc(234*8,16) JNIEnvPtr=hw.alloc(8,16)
+    if JNITable<=1 or JNIEnvPtr<=1 {jfail("JNI table allocation failed")}
+    hw.poke64(JNITable+4*8,JNIStubPage)
+    hw.poke64(JNITable+228*8,JNIStubPage+6)
+    hw.poke64(JNIEnvPtr,JNITable)
+}
+func jniLoad(name) {
+    jniPrepare()
+    if not name.starts_with("/") {jfail("System.load requires an absolute native library path")}
+    var lib=ffi.loadlib(name)
+    if lib==null {jfail("UnsatisfiedLinkError: "+name)}
+    JNILibs.push(lib)
+}
+func jniType(t) {
+    if ["I","B","S","C","Z"].contains(t) {return "int"}
+    if t=="J" {return "long"} if t=="D" {return "double"} if t=="F" {return "float"} if t=="V" {return "void"}
+    return null
+}
+func jniInvoke(c,m,args) {
+    if (m["flags"]&8)==0 {jfail("JNI bridge supports static native methods only")}
+    var d=jdescParts(m["desc"]) var types=["ptr","ptr"] var ret=jniType(d[1])
+    if ret==null or len(args)>4 {jfail("JNI bridge supports up to four primitive arguments")}
+    for t in d[0] {var ft=jniType(t) if ft==null or ft=="void" {jfail("JNI object arguments not supported")} types.push(ft)}
+    jniPrepare()
+    var name="Java_"+jniMangle(c["name"])+"_"+jniMangle(m["name"])
+    var paramDesc=m["desc"].split(")")[0] var longname=name+"__"+jniMangle(paramDesc.substring(1,len(paramDesc)))
+    var chosen=null var lib0=null
+    for lib in JNILibs {
+        ffi.def(lib,name,ret,types)
+        if lib["sigs"][name]!=null {chosen=name lib0=lib break}
+        ffi.def(lib,longname,ret,types)
+        if lib["sigs"][longname]!=null {chosen=longname lib0=lib break}
+    }
+    if chosen==null {jfail("UnsatisfiedLinkError: "+name)}
+    var clazz=JNIClasses[c["name"]]
+    if clazz==null {clazz=hw.alloc(8,16) if clazz<=1 {jfail("JNI class token allocation failed")} JNIClasses[c["name"]]=clazz}
+    var values=[]
+    var i=0 for t in d[0] {var v=args[i] values.push(t=="J"?vlong(v):t=="D"?vdouble(v):t=="F"?vfloat(v):v) i=i+1}
+    var n=len(values) var result=null
+    if n==0 {result=ffi.call(lib0,chosen,JNIEnvPtr,clazz)}
+    elif n==1 {result=ffi.call(lib0,chosen,JNIEnvPtr,clazz,values[0])}
+    elif n==2 {result=ffi.call(lib0,chosen,JNIEnvPtr,clazz,values[0],values[1])}
+    elif n==3 {result=ffi.call(lib0,chosen,JNIEnvPtr,clazz,values[0],values[1],values[2])}
+    elif n==4 {result=ffi.call(lib0,chosen,JNIEnvPtr,clazz,values[0],values[1],values[2],values[3])}
+    var t=d[1]
+    return t=="J"?vwide(result):t=="F"?vfwide(result):t=="D"?vdwide(result):t=="B"?ji8(result&255):t=="S"?ji16(result&65535):t=="C"?result&65535:t=="Z"?(result&255)!=0?1:0:result
+}
+func jniFinish() {
+    if JNIEnvPtr!=0 {
+        for name in JNIClasses.keys() {hw.free(JNIClasses[name])}
+        hw.free(JNIEnvPtr) hw.free(JNITable)
+        ffi.call(JNICrt,"munmap",JNIStubPage,4096)
+        JNIEnvPtr=0
+    }
+}

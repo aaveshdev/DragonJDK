@@ -1,0 +1,125 @@
+// Small direct x86-64 machine-code JIT. It compiles a verified integer subset,
+// with no subprocess, assembler, C compiler or external JIT library.
+// Optional Linux SysV x64 backend; other methods/targets fall back safely.
+import "ffi"
+import "hw"
+var JITEnabled=False var JITStats=False var JITLib=null var JITPages=[] var JITCalls=0 var JITCompiled=0
+func jx32(code,n) {var i=0 while i<4 {code.push((n>>(8*i))&255) i=i+1}}
+func jxemit(code,bytes0) {jappend(code,bytes0)}
+func jxlocal(code,store,slot) {jxemit(code,[store?137:139,133]) jx32(code,-4*(slot+1))}
+func jxload(code,slot) {jxlocal(code,False,slot) code.push(80)}
+func jxstore(code,slot) {code.push(88) jxlocal(code,True,slot)}
+func jxconst(code,value) {code.push(184) jx32(code,value) code.push(80)}
+func jitMachine(c,m) {
+    if (m["flags"]&8)==0 or (m["flags"]&32)!=0 or m["code"]==null or m["exceptions"]!=0 or m["locals"]>64 or m["stack"]>256 {return null}
+    var parts=jdescParts(m["desc"])
+    if qkind(parts[1])!="I" or len(parts[0])>6 {return null}
+    for t in parts[0] {if qkind(t)!="I" {return null}}
+    qflow(c,m)
+    var rows=m["decoded"][0] var order=m["decoded"][1] var live=m["flowStates"]
+    var code=[85,72,137,229,72,129,236] jx32(code,((m["locals"]*4+15)&-16))
+    var regs=[7,6,2,1,0,1] var i=0
+    while i<len(parts[0]) {
+        if i>=4 {code.push(68)}
+        jxemit(code,[137,128+(regs[i]<<3)+5]) jx32(code,-4*(i+1)) i=i+1
+    }
+    var labels={} var fixups=[]
+    for pc in order {
+        if live[str(pc)]==null {continue}
+        labels[str(pc)]=len(code)
+        var r=rows[str(pc)] var op=r["op"] var arg=r["arg"]
+        if op==0 {}
+        elif op>=2 and op<=8 {jxconst(code,op-3)}
+        elif op==16 or op==17 {jxconst(code,arg)}
+        elif op==18 or op==19 {var k=rcp(c["cp"],arg,0) if k[0]!=3 {return null} jxconst(code,k[1])}
+        elif op==21 {jxload(code,arg)}
+        elif op>=26 and op<=29 {jxload(code,op-26)}
+        elif op==54 {jxstore(code,arg)}
+        elif op>=59 and op<=62 {jxstore(code,op-59)}
+        elif op==87 {code.push(88)}
+        elif op==89 {jxemit(code,[88,80,80])}
+        elif op==95 {jxemit(code,[88,89,80,81])}
+        elif [96,100,104,120,122,124,126,128,130].contains(op) {
+            jxemit(code,[89,88])
+            if op==96 {jxemit(code,[1,200])}
+            elif op==100 {jxemit(code,[41,200])}
+            elif op==104 {jxemit(code,[15,175,193])}
+            elif op==120 {jxemit(code,[211,224])}
+            elif op==122 {jxemit(code,[211,248])}
+            elif op==124 {jxemit(code,[211,232])}
+            elif op==126 {jxemit(code,[33,200])}
+            elif op==128 {jxemit(code,[9,200])}
+            elif op==130 {jxemit(code,[49,200])}
+            code.push(80)
+        } elif op==116 {jxemit(code,[88,247,216,80])}
+        elif op==132 {jxemit(code,[129,133]) jx32(code,-4*(arg+1)) jx32(code,r["arg2"])}
+        elif op==145 {jxemit(code,[88,15,190,192,80])}
+        elif op==146 {jxemit(code,[88,15,183,192,80])}
+        elif op==147 {jxemit(code,[88,15,191,192,80])}
+        elif op>=153 and op<=164 {
+            if op<=158 {jxemit(code,[88,133,192])} else {jxemit(code,[89,88,57,200])}
+            jxemit(code,[15,[132,133,140,141,143,142][(op-153)%6]])
+            fixups.push([len(code),r["targets"][0]]) jx32(code,0)
+        } elif op==167 or op==200 {code.push(233) fixups.push([len(code),r["targets"][0]]) jx32(code,0)}
+        elif op==172 {jxemit(code,[88,201,195])}
+        else {return null}
+        if len(code)>16384 {return null}
+    }
+    for patch in fixups {
+        var dest=labels[str(patch[1])] if dest==null {return null}
+        var delta=dest-patch[0]-4 var j=0 while j<4 {code[patch[0]+j]=(delta>>(8*j))&255 j=j+1}
+    }
+    return code
+}
+func jitPrepare() {
+    if not JITEnabled {return False}
+    if JITLib!=null {return True}
+    if os.name()!="linux" or os.arch()!="x86_64" {JITEnabled=False return False}
+    JITLib=ffi.loadlib("libc.so.6") if JITLib==null {JITEnabled=False return False}
+    ffi.def(JITLib,"mmap","ptr",["ptr","size_t","int","int","int","long"])
+    ffi.def(JITLib,"mprotect","int",["ptr","size_t","int"])
+    ffi.def(JITLib,"munmap","int",["ptr","size_t"])
+    return True
+}
+func jitCompile(c,m) {
+    if len(JITPages)>=128 {return null}
+    var code=jitMachine(c,m)
+    if code==null {return null}
+    var size=(len(code)+4095)&-4096
+    var addr=ffi.call(JITLib,"mmap",0,size,3,34,-1,0)
+    if addr==null or addr==0 or addr==-1 {return null}
+    var i=0 for b in code {hw.poke8(addr+i,b) i=i+1}
+    if ffi.call(JITLib,"mprotect",addr,size,5)!=0 {ffi.call(JITLib,"munmap",addr,size) return null}
+    var name="#dragonjdk_jit_"+str(len(JITPages))
+    // Dragon exposes declared FFI signatures through this registry.
+    // Only internally generated, verified code can reach this registration.
+    var sig=[addr,5]
+    for t in jdescParts(m["desc"])[0] {sig.push(5)}
+    JITLib["sigs"][name]=sig
+    JITPages.push([addr,size,name]) JITCompiled=JITCompiled+1
+    return name
+}
+func jitTry(c,m,args) {
+    if not jitPrepare() {return [False,null]}
+    if m["jitRejected"]==True {return [False,null]}
+    var fn=m["jitEntry"]
+    if fn==null {fn=jitCompile(c,m) if fn==null {m["jitRejected"]=True return [False,null]} m["jitEntry"]=fn}
+    JITCalls=JITCalls+1
+    var n=len(args) var result=null
+    if n==0 {result=ffi.call(JITLib,fn)}
+    elif n==1 {result=ffi.call(JITLib,fn,args[0])}
+    elif n==2 {result=ffi.call(JITLib,fn,args[0],args[1])}
+    elif n==3 {result=ffi.call(JITLib,fn,args[0],args[1],args[2])}
+    elif n==4 {result=ffi.call(JITLib,fn,args[0],args[1],args[2],args[3])}
+    elif n==5 {result=ffi.call(JITLib,fn,args[0],args[1],args[2],args[3],args[4])}
+    elif n==6 {result=ffi.call(JITLib,fn,args[0],args[1],args[2],args[3],args[4],args[5])}
+    else {jfail("invalid JIT arity")}
+    return [True,result]
+}
+func jitFinish() {
+    if JITLib!=null {
+        for page in JITPages {JITLib["sigs"][page[2]]=null ffi.call(JITLib,"munmap",page[0],page[1])}
+    }
+    if JITStats {showln("DragonJDK JIT: "+str(JITCompiled)+" compiled, "+str(JITCalls)+" native calls")}
+    JITPages=[]
+}

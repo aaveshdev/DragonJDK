@@ -1,0 +1,26 @@
+// Small independent developer commands for source API summaries and class dependencies.
+func jhtml(s) {return s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")}
+func javadocSimple(files,out) {
+    var classes=[]
+    for f in files {
+        var source=file.read_all(f) if source==null {jfail("cannot read "+f)}
+        jappend(classes,jparse(source,f))
+    }
+    var html="<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Java API reference</title><style>body{font:16px system-ui,sans-serif;max-width:1050px;margin:50px auto;padding:0 24px;color:#182438}h1,h2{color:#143052}article{border-top:1px solid #d9e1eb;margin-top:28px;padding-top:16px}code{font-family:monospace}li{padding:6px}</style><h1>Java API reference</h1>"
+    for c in classes {
+        html=html+"<article><h2>"+jhtml(c["name"].replace("/","."))+"</h2><p>Superclass: <code>"+jhtml(c["parent"].replace("/","."))+"</code></p><h3>Fields</h3><ul>"
+        for f in c["fields"] {if (f["flags"]&2)==0 {html=html+"<li><code>"+jhtml(f["name"]+" : "+f["type"])+"</code></li>"}}
+        html=html+"</ul><h3>Methods</h3><ul>"
+        for m in c["methods"] {if (m["flags"]&2)==0 {html=html+"<li><code>"+jhtml(m["name"]+cmethodSig(m))+"</code></li>"}}
+        html=html+"</ul></article>"
+    }
+    jwrite(path.join(out,"index.html"),bytes(html+"</html>"))
+}
+func jdepsSimple(c) {
+    var deps={} var cp=c["cp"] var i=1
+    while i<len(cp) {
+        var v=cp[i] if v!=null and v[0]==7 {var n=rutf(cp,v[1]) if n!=c["name"] {deps[n]=1}}
+        i=i+1
+    }
+    for n in deps.keys() {showln(c["name"].replace("/",".")+" -> "+n.replace("/","."))}
+}

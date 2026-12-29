@@ -1,0 +1,136 @@
+// Strict Java source AOT subset. The regular compiler validates Java typing
+// first; this backend rejects everything outside its narrower contract.
+var JNMethods={} var JNVars={} var JNSteps=[]
+func jnFail(s) {jfail("native Java subset: "+s+"; use jexe without --native for broader VM support")}
+func jnName(s) {return "jn_"+jexeHex(jutf(s))}
+func jnQuote(s) {return "\""+s.replace("\\","\\\\").replace("\"","\\\"").replace("\n","\\n").replace("\r","\\r").replace("\t","\\t")+"\""}
+func jnJoin(a) {var s="" var k=0 for v in a {if k>0 {s=s+","} s=s+v k=k+1} return s}
+func jnType(e) {
+    var k=e[0]
+    if k=="lit" {return e[1]}
+    if k=="var" {return JNVars[e[1]]}
+    if k=="array" {return "["+e[1]}
+    if k=="index" {var t=jnType(e[1]) if t!=null and t.starts_with("[") {return t.substring(1,len(t))}}
+    if k=="member" and e[2]=="length" {return "I"}
+    if k=="un" {return e[1]=="!"?"Z":"I"}
+    if k=="bin" {
+        if ["==","!=","<",">","<=",">=","&&","||"].contains(e[1]) {return "Z"}
+        if e[1]=="+" and (jnType(e[2])=="Ljava/lang/String;" or jnType(e[3])=="Ljava/lang/String;") {return "Ljava/lang/String;"}
+        return "I"
+    }
+    if k=="call" and e[1][0]=="var" and JNMethods[e[1][1]]!=null {return JNMethods[e[1][1]]["ret"]}
+    jnFail("unsupported expression type "+k)
+}
+func jnText(e) {
+    var t=jnType(e) var v=jnExpr(e)
+    if t=="Z" {return "("+v+"?\"true\":\"false\")"}
+    if t=="I" {return "str("+v+")"}
+    if t=="Ljava/lang/String;" {return v}
+    jnFail("unsupported string conversion")
+}
+func jnExpr(e) {
+    var k=e[0]
+    if k=="lit" {
+        if e[1]=="I" {return str(e[2])}
+        if e[1]=="Z" {return e[2]==0?"False":"True"}
+        if e[1]=="Ljava/lang/String;" {return jnQuote(e[2])}
+        jnFail("unsupported literal")
+    }
+    if k=="var" {
+        if JNVars[e[1]]==null {jnFail("unknown or unsupported variable "+e[1])}
+        return jnName(e[1])
+    }
+    if k=="array" {if e[1]!="I" {jnFail("only int arrays can be allocated")} return "jn_array("+jnExpr(e[2])+")"}
+    if k=="index" {return "jn_index("+jnExpr(e[1])+","+jnExpr(e[2])+")"}
+    if k=="member" and e[2]=="length" {return "len("+jnExpr(e[1])+")"}
+    if k=="un" {
+        var v=jnExpr(e[2])
+        if e[1]=="-" {return "jn_wrap(-("+v+"))"}
+        if e[1]=="+" {return "("+v+")"}
+        if e[1]=="!" {return "(not "+v+")"}
+        jnFail("unary operator "+e[1])
+    }
+    if k=="bin" {
+        var op=e[1]
+        if op=="+" and jnType(e)=="Ljava/lang/String;" {return "("+jnText(e[2])+"+"+jnText(e[3])+")"}
+        if ["==","!="].contains(op) and not ["I","Z"].contains(jnType(e[2])) {jnFail("reference equality not supported")}
+        var a=jnExpr(e[2]) var b=jnExpr(e[3])
+        if ["+","-","*"].contains(op) {return "jn_wrap(("+a+")"+op+"("+b+"))"}
+        if op=="/" {return "jn_div("+a+","+b+")"}
+        if op=="%" {return "jn_rem("+a+","+b+")"}
+        if op=="&&" {op=" and "} elif op=="||" {op=" or "}
+        if ["==","!=","<",">","<=",">="," and "," or "].contains(op) {return "("+a+op+b+")"}
+        jnFail("binary operator "+op)
+    }
+    if k=="call" {
+        var c=e[1]
+        if c[0]!="var" or JNMethods[c[1]]==null or c[1]=="main" {jnFail("only same-class static function calls supported")}
+        var a=[] for x in e[2] {a.push(jnExpr(x))}
+        return jnName(c[1])+"("+jnJoin(a)+")"
+    }
+    jnFail("expression "+k)
+}
+func jnStmt(s) {
+    if s==null {return ""}
+    var k=s[0]
+    if k=="block" {var code="" for x in s[1] {code=code+jnStmt(x)} return code}
+    if k=="var" {
+        if not ["I","Z","[I","Ljava/lang/String;"].contains(s[1]) or s[3]==null {jnFail("unsupported or uninitialized local")}
+        if JNVars[s[2]]!=null {jnFail("local name reuse")}
+        var value=jnExpr(s[3]) JNVars[s[2]]=s[1]
+        return "var "+jnName(s[2])+"="+value+"\n"
+    }
+    if k=="set" {
+        if s[1][0]=="index" {
+            if s[2]!="=" or jnType(s[1])!="I" {jnFail("only simple int array element assignment supported")}
+            return "jn_set("+jnExpr(s[1][1])+","+jnExpr(s[1][2])+","+jnExpr(s[3])+")\n"
+        }
+        if s[1][0]!="var" {jnFail("assignment target")}
+        var v=jnExpr(s[1]) var rhs=jnExpr(s[3])
+        if s[2]=="=" {return v+"="+rhs+"\n"}
+        return v+"="+jnExpr(["bin",s[2][0],s[1],s[3]])+"\n"
+    }
+    if k=="if" {var code="if "+jnExpr(s[1])+" {\n"+jnStmt(s[2])+"}\n" if s[3]!=null {code=code+"else {\n"+jnStmt(s[3])+"}\n"} return code}
+    if k=="while" {
+        JNSteps.push("") var code="while "+jnExpr(s[1])+" {\n"+jnStmt(s[2])+"}\n" JNSteps.pop() return code
+    }
+    if k=="for" {
+        var init=jnStmt(s[1]) var cond=jnExpr(s[2]) var step=jnStmt(s[3])
+        JNSteps.push(step) var body=jnStmt(s[4]) JNSteps.pop()
+        return init+"while "+cond+" {\n"+body+step+"}\n"
+    }
+    if k=="return" {return s[1]==null?"return null\n":"return "+jnExpr(s[1])+"\n"}
+    if k=="break" {return "break\n"}
+    if k=="continue" {return JNSteps[len(JNSteps)-1]+"continue\n"}
+    if k=="expr" {
+        var e=s[1]
+        if e[0]=="call" {
+            var c=e[1]
+            if c[0]=="member" and c[2]=="println" and c[1][0]=="member" and c[1][2]=="out" and c[1][1][0]=="var" and c[1][1][1]=="System" {
+                if len(e[2])!=1 {jnFail("println takes one argument")}
+                return "showln("+jnText(e[2][0])+")\n"
+            }
+        }
+        return jnExpr(e)+"\n"
+    }
+    jnFail("statement "+k)
+}
+func jnSource(c) {
+    if len(c["fields"])!=0 or c["parent"]!="java/lang/Object" or len(c["interfaces"])!=0 {jnFail("class fields, inheritance and interfaces not supported")}
+    JNMethods={}
+    for m in c["methods"] {
+        var n=m["name"]
+        if n=="<init>" {if len(m["params"])!=0 or len(m["body"][1])!=0 {jnFail("custom constructor")} continue}
+        if (m["flags"]&8)==0 or (m["flags"]&32)!=0 or m["body"]==null or JNMethods[n]!=null {jnFail("only non-overloaded static functions supported")}
+        if n!="main" and not ["I","Z","V"].contains(m["ret"]) {jnFail("only int/boolean/void return types supported")}
+        JNMethods[n]=m
+    }
+    var code="func jn_wrap(n) {n=n&4294967295 if n>=2147483648 {n=n-4294967296} return n}\nfunc jn_div(a,b) {if b==0 {raise \"ArithmeticException: / by zero\"} return jn_wrap(int(float(a)/float(b)))}\nfunc jn_rem(a,b) {return jn_wrap(a-jn_div(a,b)*b)}\nfunc jn_array(n) {if n<0 {raise \"NegativeArraySizeException\"} var a=[] var i=0 while i<n {a.push(0) i=i+1} return a}\nfunc jn_index(a,i) {if i<0 or i>=len(a) {raise \"ArrayIndexOutOfBoundsException\"} return a[i]}\nfunc jn_set(a,i,v) {if i<0 or i>=len(a) {raise \"ArrayIndexOutOfBoundsException\"} a[i]=v}\n"
+    for n in JNMethods.keys() {
+        var m=JNMethods[n] JNVars={} JNSteps=[] var args=[]
+        if n!="main" {for p in m["params"] {if not ["I","Z"].contains(p[0]) {jnFail("only int/boolean parameters supported")} JNVars[p[1]]=p[0] args.push(jnName(p[1]))}}
+        else {var p=m["params"][0] JNVars[p[1]]=p[0] args.push(jnName(p[1]))}
+        code=code+"func "+jnName(n)+"("+jnJoin(args)+") {\n"+jnStmt(m["body"])+"\n}\n"
+    }
+    return code+jnName("main")+"(argv)\n"
+}

@@ -1,0 +1,102 @@
+// PKZIP stored and DEFLATE entries. No native archive dependency.
+func z16(b,n) {jbyte(b,n) jbyte(b,n>>8)}
+func z32(b,n) {z16(b,n) z16(b,n>>16)}
+func zget(b,p,n) {
+    if p<0 or p+n>len(b) {jfail("truncated ZIP")}
+    var v=0 var i=0
+    while i<n {v=v|(b[p+i]<<(8*i)) i=i+1}
+    return v
+}
+func zcrc(b) {
+    var c=4294967295
+    for v in b {
+        c=c^v var i=0
+        while i<8 {if (c&1)!=0 {c=(c>>1)^3988292384} else {c=c>>1} i=i+1}
+    }
+    return c^4294967295
+}
+func zstring(b) {var s="" for c in b {if c==0 or c>=128 {jfail("non-ASCII ZIP names unsupported")} s=s+chr(c)} return s}
+func zsafe(n) {
+    if n=="" or n.starts_with("/") or n.contains("\\") or n.contains(":") {jfail("invalid archive path "+n)}
+    for part in n.split("/") {if part==".." or part=="." or part=="" {jfail("invalid archive path "+n)}}
+}
+func zbuild(entries) {
+    var out=[] var central=[]
+    if len(entries)>65535 {jfail("too many ZIP entries")}
+    for n in entries.keys() {
+        zsafe(n)
+        var name=bytes(n) for ch in name {if ch>=128 {jfail("non-ASCII ZIP name")}}
+        var b=entries[n] var crc=zcrc(b) var off=len(out)
+        z32(out,0x04034b50) z16(out,20) z16(out,0) z16(out,0) z16(out,0) z16(out,33)
+        z32(out,crc) z32(out,len(b)) z32(out,len(b)) z16(out,len(name)) z16(out,0)
+        jappend(out,name) jappend(out,b)
+        z32(central,0x02014b50) z16(central,20) z16(central,20) z16(central,0) z16(central,0)
+        z16(central,0) z16(central,33) z32(central,crc) z32(central,len(b)) z32(central,len(b))
+        z16(central,len(name)) z16(central,0) z16(central,0) z16(central,0) z16(central,0)
+        z32(central,0) z32(central,off) jappend(central,name)
+    }
+    var offset=len(out) jappend(out,central)
+    z32(out,0x06054b50) z16(out,0) z16(out,0) z16(out,len(entries)) z16(out,len(entries))
+    z32(out,len(central)) z32(out,offset) z16(out,0)
+    return out
+}
+func zread(b) {
+    var pos=len(b)-22 var end=-1
+    while pos>=0 and pos>=len(b)-65557 {
+        if zget(b,pos,4)==0x06054b50 and pos+22+zget(b,pos+20,2)==len(b) {end=pos break}
+        pos=pos-1
+    }
+    if end<0 {jfail("missing ZIP directory")}
+    if zget(b,end+4,4)!=0 {jfail("multi-disk ZIP unsupported")}
+    var cnt=zget(b,end+10,2)
+    var offset=zget(b,end+16,4) var size=zget(b,end+12,4)
+    if offset+size!=end {jfail("invalid ZIP directory")}
+    var entries={} var i=0 var total=0
+    while i<cnt {
+        if zget(b,offset,4)!=0x02014b50 {jfail("invalid ZIP entry")}
+        var flags=zget(b,offset+8,2) var method=zget(b,offset+10,2)
+        var crc=zget(b,offset+16,4) var compressed=zget(b,offset+20,4) var length=zget(b,offset+24,4)
+        var nl=zget(b,offset+28,2) var ex=zget(b,offset+30,2) var cm=zget(b,offset+32,2)
+        var local=zget(b,offset+42,4)
+        if offset+46+nl+ex+cm>end {jfail("bad ZIP entry length")}
+        var n=zstring(b.slice(offset+46,offset+46+nl))
+        offset=offset+46+nl+ex+cm i=i+1
+        if n.ends_with("/") {continue}
+        zsafe(n)
+        total=total+length
+        if total>33554432 or length>16777216 {jfail("archive exceeds runtime size limit")}
+        if (flags&1)!=0 or not [0,8].contains(method) or method==0 and length!=compressed {jfail("unsupported ZIP encryption or compression")}
+        if zget(b,local,4)!=0x04034b50 {jfail("missing local ZIP header")}
+        var start=local+30+zget(b,local+26,2)+zget(b,local+28,2)
+        if start<0 or start+compressed>end {jfail("invalid ZIP data length")}
+        var data=b.slice(start,start+compressed)
+        if method==8 {data=inflateRaw(data,length)}
+        if zcrc(data)!=crc {jfail("ZIP checksum mismatch: "+n)}
+        if entries[n]!=null {jfail("duplicate ZIP entry "+n)}
+        entries[n]=data
+    }
+    if offset!=end {jfail("ZIP directory size mismatch")}
+    return entries
+}
+func zcollect(entries,base,n) {
+    if len(n)>4096 {jfail("archive path too long")}
+    if n=="" or n=="." {
+        for child in os.listdir(base) {zcollect(entries,base,child)}
+        return null
+    }
+    zsafe(n) var p=path.join(base,n)
+    if file.is_dir(p) {for child2 in os.listdir(p) {zcollect(entries,base,n+"/"+child2)}}
+    else {
+        if entries[n]!=null {jfail("duplicate archive entry "+n)}
+        entries[n]=jread(p)
+    }
+}
+func manifestMain(entries) {
+    var b=entries["META-INF/MANIFEST.MF"]
+    if b==null {jfail("JAR missing manifest")}
+    var s=zstring(b)
+    for line in s.split("\n") {
+        if line.starts_with("Main-Class: ") {return line.substring(12,len(line)).trim().replace(".","/")}
+    }
+    jfail("JAR missing Main-Class")
+}

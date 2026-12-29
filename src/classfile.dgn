@@ -1,0 +1,133 @@
+func ru(r,n) {
+    var b=r[0] var p=r[1]
+    if n<0 or p<0 or p+n>len(b) {jfail("truncated class file")}
+    var x=0 var i=0
+    while i<n {x=(x<<8)|b[p+i] i=i+1}
+    r[1]=p+n return x
+}
+func rbytes(r,n) {
+    var b=r[0] var p=r[1] if n<0 or p+n>len(b) {jfail("truncated class file")}
+    r[1]=p+n return b.slice(p,p+n)
+}
+func rskip(r,n) {if n<0 or r[1]+n>len(r[0]) {jfail("truncated class attribute")} r[1]=r[1]+n}
+func rcp(c,i,tag) {
+    if i<=0 or i>=len(c) or c[i]==null {jfail("invalid constant pool index "+str(i))}
+    var v=c[i] if tag!=0 and v[0]!=tag {jfail("invalid constant pool tag")}
+    return v
+}
+func rutf(c,i) {return rcp(c,i,1)[1]}
+func rclass(c,i) {return rutf(c,rcp(c,i,7)[1])}
+func rmember(c,i) {
+    var v=rcp(c,i,0)
+    if not [9,10,11].contains(v[0]) {jfail("expected member reference")}
+    var nt=rcp(c,v[2],12)
+    return [rclass(c,v[1]),rutf(c,nt[1]),rutf(c,nt[2])]
+}
+func rattrs(r,c) {
+    var attrs={} var n=ru(r,2)
+    while n>0 {
+        var name=rutf(c,ru(r,2)) var size=ru(r,4)
+        if name=="Code" or name=="ConstantValue" or name=="BootstrapMethods" or name=="Signature" or name=="RuntimeVisibleAnnotations" or name=="RuntimeInvisibleAnnotations" or name=="AnnotationDefault" {attrs[name]=rbytes(r,size)}
+        else {rskip(r,size)}
+        n=n-1
+    }
+    return attrs
+}
+func rmemberData(r,c,isMethod) {
+    var f=ru(r,2) var n=rutf(c,ru(r,2)) var t=rutf(c,ru(r,2))
+    var a=rattrs(r,c) var row={"flags":f,"name":n,"desc":t,"attrs":a}
+    if isMethod and a["Code"]!=null {
+        var rd=[a["Code"],0] row["stack"]=ru(rd,2) row["locals"]=ru(rd,2)
+        var size=ru(rd,4) if size==0 or size>65535 {jfail("invalid Code length")}
+        row["code"]=rbytes(rd,size) row["exceptions"]=ru(rd,2)
+        var handlers=[]
+        for j in range(row["exceptions"]) {var h=[ru(rd,2),ru(rd,2),ru(rd,2),ru(rd,2)] if h[0]>=h[1] or h[1]>size or h[2]>=size {jfail("invalid exception table")} handlers.push(h)}
+        row["handlers"]=handlers rattrs(rd,c)
+        if rd[1]!=len(rd[0]) {jfail("invalid Code attribute")}
+    }
+    return row
+}
+func readClass(bytes0) {
+    if bytes0==null {jfail("missing class bytes")}
+    var r=[bytes0,0]
+    if ru(r,4)!=0xcafebabe {jfail("invalid class magic")}
+    var minor=ru(r,2) var major=ru(r,2)
+    if major<45 or major>70 or minor==65535 {jfail("unsupported class version "+str(major))}
+    var cp=[null] var count=ru(r,2) var i=1
+    while i<count {
+        var t=ru(r,1)
+        if t==1 {cp.push([t,jdecode(rbytes(r,ru(r,2)))])}
+        elif t==3 {cp.push([t,ji32(ru(r,4))])}
+        elif t==4 {cp.push([t,ru(r,4)])}
+        elif t==5 or t==6 {cp.push([t,ru(r,4),ru(r,4)]) cp.push(null) i=i+1}
+        elif [7,8,16,19,20].contains(t) {cp.push([t,ru(r,2)])}
+        elif [9,10,11,12,17,18].contains(t) {cp.push([t,ru(r,2),ru(r,2)])}
+        elif t==15 {cp.push([t,ru(r,1),ru(r,2)])}
+        else {jfail("unknown constant pool tag "+str(t))}
+        i=i+1
+    }
+    if len(cp)!=count {jfail("bad constant pool length")}
+    var flags=ru(r,2) var name=rclass(cp,ru(r,2)) var si=ru(r,2) var parent=null
+    if si>0 {parent=rclass(cp,si)}
+    var ic=ru(r,2) var interfaces=[]
+    while ic>0 {interfaces.push(rclass(cp,ru(r,2))) ic=ic-1}
+    var fields={} var methods={} var nf=ru(r,2)
+    while nf>0 {var f=rmemberData(r,cp,False) if fields[f["name"]]!=null {jfail("duplicate or overloaded field unsupported")} fields[f["name"]]=f nf=nf-1}
+    var nm=ru(r,2)
+    while nm>0 {var m=rmemberData(r,cp,True) var key=m["name"]+m["desc"] if methods[key]!=null {jfail("duplicate method descriptor")} methods[key]=m nm=nm-1}
+    var attrs=rattrs(r,cp)
+    if r[1]!=len(bytes0) {jfail("trailing class data")}
+    return {"name":name,"parent":parent,"flags":flags,"major":major,"minor":minor,"cp":cp,"fields":fields,"methods":methods,"attrs":attrs,"interfaces":interfaces,"static":{},"state":0}
+}
+func jinspect(c,dis) {
+    showln("class "+c["name"].replace("/","."))
+    showln("  major version: "+str(c["major"]))
+    showln("  constant pool entries: "+str(len(c["cp"])-1))
+    for n in c["fields"].keys() {var f=c["fields"][n] showln("  field "+n+" "+f["desc"])}
+    for k in c["methods"].keys() {
+        var m=c["methods"][k] var extra=""
+        if m["code"]!=null {extra=" ("+str(len(m["code"]))+" bytes, "+str(m["locals"])+" locals)"}
+        showln("  "+((m["flags"]&8)!=0?"static ":"")+k+extra)
+        if dis {jdisassemble(c,m)}
+    }
+}
+func jdisassemble(c,m) {
+    var code=m["code"] if code==null {return null}
+    var names={"0":"nop","1":"aconst_null","16":"bipush","17":"sipush","18":"ldc","19":"ldc_w","20":"ldc2_w","21":"iload","23":"fload","56":"fstore","48":"faload","81":"fastore","98":"fadd","102":"fsub","106":"fmul","110":"fdiv","114":"frem","118":"fneg","134":"i2f","137":"l2f","139":"f2i","140":"f2l","141":"f2d","144":"d2f","149":"fcmpl","150":"fcmpg","174":"freturn","22":"lload","24":"dload","25":"aload","46":"iaload","47":"laload","49":"daload","50":"aaload","51":"baload","52":"caload","54":"istore","55":"lstore","57":"dstore","58":"astore","79":"iastore","80":"lastore","82":"dastore","83":"aastore","84":"bastore","85":"castore","87":"pop","88":"pop2","89":"dup","90":"dup_x1","92":"dup2","95":"swap","96":"iadd","97":"ladd","99":"dadd","100":"isub","101":"lsub","103":"dsub","104":"imul","105":"lmul","107":"dmul","108":"idiv","109":"ldiv","111":"ddiv","112":"irem","113":"lrem","115":"drem","116":"ineg","117":"lneg","119":"dneg","120":"ishl","121":"lshl","122":"ishr","123":"lshr","124":"iushr","125":"lushr","126":"iand","127":"land","128":"ior","129":"lor","130":"ixor","131":"lxor","132":"iinc","133":"i2l","135":"i2d","136":"l2i","138":"l2d","145":"i2b","146":"i2c","147":"i2s","148":"lcmp","151":"dcmpl","152":"dcmpg","153":"ifeq","154":"ifne","155":"iflt","156":"ifge","157":"ifgt","158":"ifle","159":"if_icmpeq","160":"if_icmpne","161":"if_icmplt","162":"if_icmpge","163":"if_icmpgt","164":"if_icmple","165":"if_acmpeq","166":"if_acmpne","167":"goto","170":"tableswitch","171":"lookupswitch","172":"ireturn","173":"lreturn","175":"dreturn","176":"areturn","177":"return","178":"getstatic","179":"putstatic","180":"getfield","181":"putfield","182":"invokevirtual","183":"invokespecial","184":"invokestatic","185":"invokeinterface","186":"invokedynamic","187":"new","188":"newarray","189":"anewarray","190":"arraylength","191":"athrow","192":"checkcast","193":"instanceof","142":"d2i","143":"d2l","145":"i2b","146":"i2c","147":"i2s","53":"saload","86":"sastore","198":"ifnull","199":"ifnonnull","200":"goto_w"}
+    var r=[code,0]
+    while r[1]<len(code) {
+        var at=r[1] var op=ru(r,1) var name=names[str(op)] var operand=""
+        if op>=2 and op<=8 {name="iconst_"+str(op-3)}
+        elif op==9 or op==10 {name="lconst_"+str(op-9)}
+        elif op>=11 and op<=13 {name="fconst_"+str(op-11)}
+        elif op==14 or op==15 {name="dconst_"+str(op-14)}
+        elif op>=26 and op<=29 {name="iload_"+str(op-26)}
+        elif op>=30 and op<=33 {name="lload_"+str(op-30)}
+        elif op>=34 and op<=37 {name="fload_"+str(op-34)}
+        elif op>=38 and op<=41 {name="dload_"+str(op-38)}
+        elif op>=42 and op<=45 {name="aload_"+str(op-42)}
+        elif op>=59 and op<=62 {name="istore_"+str(op-59)}
+        elif op>=63 and op<=66 {name="lstore_"+str(op-63)}
+        elif op>=67 and op<=70 {name="fstore_"+str(op-67)}
+        elif op>=71 and op<=74 {name="dstore_"+str(op-71)}
+        elif op>=75 and op<=78 {name="astore_"+str(op-75)}
+        if name==null {showln("    "+str(at)+": unsupported opcode "+str(op)) return null}
+        if op==16 {operand=str(ji8(ru(r,1)))}
+        elif op==17 {operand=str(ji16(ru(r,2)))}
+        elif [18,19,20,187,189,192,193].contains(op) {operand="#"+str(ru(r,op==18?1:2))}
+        elif [21,22,23,24,25,54,55,56,57,58,188].contains(op) {operand=str(ru(r,1))}
+        elif op==132 {operand=str(ru(r,1))+", "+str(ji8(ru(r,1)))}
+        elif op>=153 and op<=167 or op==198 or op==199 {operand=str(at+ji16(ru(r,2)))}
+        elif op==200 {operand=str(at+ji32(ru(r,4)))}
+        elif op>=178 and op<=185 {var ref=rmember(c["cp"],ru(r,2)) operand=ref[0]+"."+ref[1]+ref[2] if op==185 {ru(r,2)}}
+        elif op==186 {operand="#"+str(ru(r,2)) ru(r,2)}
+        elif op==170 or op==171 {
+            while r[1]%4!=0 {ru(r,1)}
+            var def=at+ji32(ru(r,4))
+            if op==170 {var low=ji32(ru(r,4)) var high=ji32(ru(r,4)) if high<low {jfail("invalid tableswitch")} rskip(r,4*(high-low+1)) operand=str(low)+".."+str(high)}
+            else {var n=ru(r,4) rskip(r,n*8) operand=str(n)+" pairs"}
+            operand=operand+" default "+str(def)
+        }
+        showln("    "+str(at)+": "+name+(operand==""?"":" "+operand))
+    }
+}

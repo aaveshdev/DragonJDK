@@ -1,0 +1,243 @@
+// Classfile verification: structural checks and category/type dataflow for
+// implemented opcodes. Reference assignability, uninitialized-object tracking,
+// StackMapTable enforcement and full linkage/access checks are not implemented.
+func qerror(msg) {jfail("VerifyError: "+msg)}
+func qkind(desc) {
+    if jtypeRef(desc) {return "A"}
+    if ["I","B","C","S","Z"].contains(desc) {return "I"}
+    if ["J","D","F","V"].contains(desc) {return desc}
+    qerror("invalid descriptor "+desc)
+}
+func qslots(k) {return k=="J" or k=="D"?2:1}
+func qfieldType(desc,voidOK) {
+    if desc=="" {qerror("empty descriptor")}
+    var i=0
+    while i<len(desc) and desc[i]=="[" {i=i+1}
+    if i>255 or i>=len(desc) {qerror("invalid array descriptor")}
+    var t=desc.substring(i,len(desc))
+    if t.starts_with("L") {
+        if len(t)<3 or not t.ends_with(";") or t.substring(1,len(t)-1).contains(";") or t.contains(".") or t.contains("[") {qerror("invalid object descriptor "+desc)}
+    } elif not ["I","B","C","S","Z","J","D","F"].contains(t) and not (voidOK and i==0 and t=="V") {qerror("invalid field descriptor "+desc)}
+    return qkind(desc)
+}
+func qmethodType(desc) {
+    var parts=jdescParts(desc) var slots=0
+    for t in parts[0] {qfieldType(t,False) slots=slots+qslots(qkind(t))}
+    if slots>255 {qerror("too many parameter slots")}
+    qfieldType(parts[1],True)
+    return parts
+}
+func qdecode(c,m) {
+    var code=m["code"] var cp=c["cp"] var rd=[code,0] var instructions={} var order=[]
+    while rd[1]<len(code) {
+        var at=rd[1] var op=ru(rd,1) var arg=null var arg2=null var targets=[] var fall=True
+        if op>201 {qerror("reserved opcode "+str(op))}
+        if op==16 {arg=ji8(ru(rd,1))}
+        elif op==17 {arg=ji16(ru(rd,2))}
+        elif op==18 or op==19 or op==20 {
+            arg=ru(rd,op==18?1:2) var tag=rcp(cp,arg,0)[0]
+            if op==20 and not [5,6,17].contains(tag) or op!=20 and not [3,4,7,8,15,16,17].contains(tag) {qerror("invalid ldc constant")}
+        } elif op>=21 and op<=25 or op>=54 and op<=58 or op==169 {arg=ru(rd,1)}
+        elif op==132 {arg=ru(rd,1) arg2=ji8(ru(rd,1))}
+        elif op>=153 and op<=168 or op==198 or op==199 {targets.push(at+ji16(ru(rd,2))) if op==167 or op==168 {fall=False}}
+        elif op==200 or op==201 {targets.push(at+ji32(ru(rd,4))) fall=False}
+        elif op==170 or op==171 {
+            while rd[1]%4!=0 {if ru(rd,1)!=0 {qerror("switch padding")}}
+            targets.push(at+ji32(ru(rd,4))) fall=False
+            if op==170 {
+                var low=ji32(ru(rd,4)) var high=ji32(ru(rd,4))
+                if high<low or high-low>16384 {qerror("invalid tableswitch")}
+                var n=high-low+1 while n>0 {targets.push(at+ji32(ru(rd,4))) n=n-1}
+            } else {
+                var n2=ji32(ru(rd,4)) var last=null if n2<0 or n2>8192 {qerror("invalid lookupswitch")}
+                while n2>0 {var k=ji32(ru(rd,4)) if last!=null and k<=last {qerror("unsorted lookupswitch")} last=k targets.push(at+ji32(ru(rd,4))) n2=n2-1}
+            }
+        } elif op>=178 and op<=181 {arg=ru(rd,2) rcp(cp,arg,9)}
+        elif op>=182 and op<=185 {
+            arg=ru(rd,2) var tag2=rcp(cp,arg,0)[0]
+            if op==185 {
+                if tag2!=11 {qerror("invokeinterface reference")}
+                var slots=1 for t in qmethodType(rmember(cp,arg)[2])[0] {slots=slots+qslots(qkind(t))}
+                if ru(rd,1)!=slots or ru(rd,1)!=0 {qerror("invokeinterface count")}
+            } elif op==182 and tag2!=10 or (op==183 or op==184) and not [10,11].contains(tag2) {qerror("method reference kind")}
+        } elif op==186 {arg=ru(rd,2) rcp(cp,arg,18) if ru(rd,2)!=0 {qerror("invokedynamic reserved bytes")}}
+        elif op==187 or op==189 or op==192 or op==193 {arg=ru(rd,2) rclass(cp,arg)}
+        elif op==188 {arg=ru(rd,1) if arg<4 or arg>11 {qerror("invalid newarray type")}}
+        elif op==196 {
+            op=ru(rd,1)
+            if not (op>=21 and op<=25 or op>=54 and op<=58 or op==132 or op==169) {qerror("invalid wide opcode")}
+            arg=ru(rd,2) if op==132 {arg2=ji16(ru(rd,2))}
+        } elif op==197 {
+            arg=ru(rd,2) var d=rclass(cp,arg) arg2=ru(rd,1)
+            var dim=0 while dim<len(d) and d[dim]=="[" {dim=dim+1}
+            if arg2==0 or arg2>dim {qerror("invalid multianewarray dimensions")}
+        }
+        if op>=172 and op<=177 or op==191 or op==169 {fall=False}
+        var li=-1 var width=1
+        if op>=21 and op<=25 or op>=54 and op<=58 or op==132 or op==169 {li=arg if op==22 or op==24 or op==55 or op==57 {width=2}}
+        elif op>=26 and op<=45 {li=(op-26)%4 if op>=30 and op<=33 or op>=38 and op<=41 {width=2}}
+        elif op>=59 and op<=78 {li=(op-59)%4 if op>=63 and op<=66 or op>=71 and op<=74 {width=2}}
+        if li>=0 and li+width>m["locals"] {qerror("local index exceeds max_locals")}
+        var row={"op":op,"at":at,"next":rd[1],"arg":arg,"arg2":arg2,"targets":targets,"fall":fall}
+        instructions[str(at)]=row order.push(at)
+    }
+    for pc in order {
+        var row2=instructions[str(pc)]
+        for target in row2["targets"] {if instructions[str(target)]==null {qerror("branch target not an instruction")}}
+    }
+    for h in m["handlers"] {
+        if instructions[str(h[0])]==null or instructions[str(h[2])]==null or (h[1]!=len(code) and instructions[str(h[1])]==null) {qerror("exception table not aligned")}
+        if h[3]!=0 {rclass(cp,h[3])}
+    }
+    return [instructions,order]
+}
+func qclass(c) {
+    var cp=c["cp"] var ix=1
+    while ix<len(cp) {
+        var v=cp[ix] ix=ix+1
+        if v==null {continue}
+        var tag=v[0]
+        if [7,8,16,19,20].contains(tag) {var value=rutf(cp,v[1]) if tag==16 {qmethodType(value)}}
+        elif [9,10,11].contains(tag) {var r=rmember(cp,ix-1) if tag==9 {qfieldType(r[2],False)} else {qmethodType(r[2])}}
+        elif tag==12 {rutf(cp,v[1]) rutf(cp,v[2])}
+        elif tag==15 {if v[1]<1 or v[1]>9 or not [9,10,11].contains(rcp(cp,v[2],0)[0]) {qerror("bad method handle")}}
+        elif tag==17 or tag==18 {var nt=rcp(cp,v[2],12) var d=rutf(cp,nt[2]) if tag==17 {qfieldType(d,False)} else {qmethodType(d)}}
+    }
+    for key in c["fields"].keys() {qfieldType(c["fields"][key]["desc"],False)}
+    for key2 in c["methods"].keys() {
+        var m=c["methods"][key2] var parts=qmethodType(m["desc"]) var abs=(m["flags"]&1280)!=0
+        if abs and m["code"]!=null or not abs and m["code"]==null {qerror("invalid Code presence: "+m["name"])}
+        if m["code"]!=null {
+            var locals=(m["flags"]&8)==0?1:0
+            for t in parts[0] {locals=locals+qslots(qkind(t))}
+            if locals>m["locals"] {qerror("parameters exceed max_locals")}
+            m["decoded"]=qdecode(c,m)
+        }
+    }
+}
+func qpop(stack,kind) {
+    if len(stack)==0 {qerror("stack underflow")}
+    var got=stack.pop()
+    if kind!=null and got!=kind {qerror("operand type expected "+kind+", got "+got)}
+    return got
+}
+func qreadLocal(locals,i,kind) {
+    if i<0 or i>=len(locals) or locals[i]!=kind {qerror("invalid local type at "+str(i))}
+    if qslots(kind)==2 and (i+1>=len(locals) or locals[i+1]!="2") {qerror("invalid category-2 local")}
+    return kind
+}
+func qwriteLocal(locals,i,kind) {
+    if i<0 or i+qslots(kind)>len(locals) {qerror("local overflow")}
+    if i>0 and locals[i]=="2" {locals[i-1]="T"}
+    if qslots(locals[i])==2 and i+1<len(locals) {locals[i+1]="T"}
+    if qslots(kind)==2 {
+        if i+1<len(locals) and qslots(locals[i+1])==2 and i+2<len(locals) {locals[i+2]="T"}
+        locals[i+1]="2"
+    }
+    locals[i]=kind
+}
+func qmerge(states,work,target,locals,stack) {
+    var key=str(target) var old=states[key]
+    if old==null {states[key]=[locals.slice(0,len(locals)),stack.slice(0,len(stack))] work.push(target) return null}
+    if len(old[1])!=len(stack) {qerror("inconsistent stack height at "+key)}
+    var i=0 while i<len(stack) {if stack[i]!=old[1][i] {qerror("inconsistent stack category at "+key)} i=i+1}
+    var changed=False i=0
+    while i<len(locals) {if old[0][i]!=locals[i] and old[0][i]!="T" {old[0][i]="T" changed=True} i=i+1}
+    if changed {work.push(target)}
+}
+func qduplicate(s,op) {
+    var a=qpop(s,null) var wa=qslots(a)
+    if op==87 {if wa!=1 {qerror("pop category")} return null}
+    if op==88 {if wa==1 and qslots(qpop(s,null))!=1 {qerror("pop2 category")} return null}
+    if op==89 {if wa!=1 {qerror("dup category")} s.push(a) s.push(a) return null}
+    if op==95 {var b=qpop(s,null) if wa!=1 or qslots(b)!=1 {qerror("swap category")} s.push(a) s.push(b) return null}
+    var top=[a] var wanted=(op==90 or op==91)?1:2
+    if wanted==1 and wa!=1 {qerror("dup_x category")}
+    if wanted==2 and wa==1 {var b2=qpop(s,null) if qslots(b2)!=1 {qerror("dup2 category")} top.insert(0,b2)}
+    var lower=[] var need=op==90 or op==93?1:op==91 or op==94?2:0
+    var got=0
+    while got<need {var v=qpop(s,null) got=got+qslots(v) lower.insert(0,v)}
+    if got!=need {qerror("dup lower category")}
+    jappend(s,top) jappend(s,lower) jappend(s,top)
+}
+func qflow(c,m) {
+    if m["flowChecked"]==True {return null}
+    if m["decoded"]==null {m["decoded"]=qdecode(c,m)}
+    var inst=m["decoded"][0] var cp=c["cp"] var parts=qmethodType(m["desc"])
+    var locals=fill_list(m["locals"],"T") var slot=0
+    if (m["flags"]&8)==0 {qwriteLocal(locals,slot,"A") slot=slot+1}
+    for t in parts[0] {var k=qkind(t) qwriteLocal(locals,slot,k) slot=slot+qslots(k)}
+    var states={"0":[locals,[]]} var work=[0] var processed=0
+    while len(work)>0 {
+        processed=processed+1 if processed>1000000 {qerror("verification work limit")}
+        var pc=work.pop() var row=inst[str(pc)]
+        if row==null {qerror("control falls off method")}
+        var old=states[str(pc)] var l=old[0].slice(0,len(old[0])) var s=old[1].slice(0,len(old[1])) var op=row["op"] var arg=row["arg"]
+        var inputHeight=0 for k in s {inputHeight=inputHeight+qslots(k)} if inputHeight>m["stack"] {qerror("max_stack exceeded on entry")}
+        for h in m["handlers"] {if pc>=h[0] and pc<h[1] {qmerge(states,work,h[2],l,["A"])}}
+        if op==0 {}
+        elif op==1 {s.push("A")}
+        elif op>=2 and op<=8 or op==16 or op==17 {s.push("I")}
+        elif op==9 or op==10 {s.push("J")}
+        elif op>=11 and op<=13 {s.push("F")}
+        elif op==14 or op==15 {s.push("D")}
+        elif op>=18 and op<=20 {
+            var tag=rcp(cp,arg,0)[0] var ty=tag==3?"I":tag==4?"F":tag==5?"J":tag==6?"D":"A"
+            if tag==17 {var nt=rcp(cp,rcp(cp,arg,17)[2],12) ty=qkind(rutf(cp,nt[2]))}
+            s.push(ty)
+        } elif op>=21 and op<=25 {s.push(qreadLocal(l,arg,["I","J","F","D","A"][op-21]))}
+        elif op>=26 and op<=45 {s.push(qreadLocal(l,(op-26)%4,["I","J","F","D","A"][floor_int((op-26)/4)]))}
+        elif op>=54 and op<=58 {var ty2=["I","J","F","D","A"][op-54] qwriteLocal(l,arg,qpop(s,ty2))}
+        elif op>=59 and op<=78 {var ty3=["I","J","F","D","A"][floor_int((op-59)/4)] qwriteLocal(l,(op-59)%4,qpop(s,ty3))}
+        elif op>=46 and op<=53 {qpop(s,"I") qpop(s,"A") s.push(["I","J","F","D","A","I","I","I"][op-46])}
+        elif op>=79 and op<=86 {qpop(s,["I","J","F","D","A","I","I","I"][op-79]) qpop(s,"I") qpop(s,"A")}
+        elif op>=87 and op<=95 {qduplicate(s,op)}
+        elif op>=96 and op<=115 {var ty4=["I","J","F","D"][(op-96)%4] qpop(s,ty4) qpop(s,ty4) s.push(ty4)}
+        elif op>=116 and op<=119 {var ty5=["I","J","F","D"][op-116] qpop(s,ty5) s.push(ty5)}
+        elif op>=120 and op<=125 {var ty6=op%2==0?"I":"J" qpop(s,"I") qpop(s,ty6) s.push(ty6)}
+        elif op>=126 and op<=131 {var ty7=op%2==0?"I":"J" qpop(s,ty7) qpop(s,ty7) s.push(ty7)}
+        elif op==132 {qreadLocal(l,arg,"I")}
+        elif op>=133 and op<=147 {
+            var from=["I","I","I","J","J","J","F","F","F","D","D","D","I","I","I"][op-133]
+            var to=["J","F","D","I","F","D","I","J","D","I","J","F","I","I","I"][op-133]
+            qpop(s,from) s.push(to)
+        } elif op>=148 and op<=152 {var ty8=op==148?"J":op<=150?"F":"D" qpop(s,ty8) qpop(s,ty8) s.push("I")}
+        elif op>=153 and op<=158 or op==170 or op==171 {qpop(s,"I")}
+        elif op>=159 and op<=164 {qpop(s,"I") qpop(s,"I")}
+        elif op==165 or op==166 {qpop(s,"A") qpop(s,"A")}
+        elif op==167 or op==200 {}
+        elif op>=172 and op<=177 {
+            var ret=["I","J","F","D","A","V"][op-172]
+            if qkind(parts[1])!=ret {qerror("return type mismatch")}
+            if ret!="V" {qpop(s,ret)}
+        } elif op>=178 and op<=181 {
+            var ref=rmember(cp,arg) var ty9=qkind(ref[2])
+            if op==179 or op==181 {qpop(s,ty9)}
+            if op==180 or op==181 {qpop(s,"A")}
+            if op==178 or op==180 {s.push(ty9)}
+        } elif op>=182 and op<=186 {
+            var d=op==186?rutf(cp,rcp(cp,rcp(cp,arg,18)[2],12)[2]):rmember(cp,arg)[2] var sig=qmethodType(d)
+            var i=len(sig[0])-1 while i>=0 {qpop(s,qkind(sig[0][i])) i=i-1}
+            if op!=184 and op!=186 {qpop(s,"A")}
+            if sig[1]!="V" {s.push(qkind(sig[1]))}
+        } elif op==187 {s.push("A")}
+        elif op==188 or op==189 {qpop(s,"I") s.push("A")}
+        elif op==190 {qpop(s,"A") s.push("I")}
+        elif op==191 {qpop(s,"A")}
+        elif op==192 {qpop(s,"A") s.push("A")}
+        elif op==193 {qpop(s,"A") s.push("I")}
+        elif op==194 or op==195 or op==198 or op==199 {qpop(s,"A")}
+        elif op==197 {var i2=0 while i2<row["arg2"] {qpop(s,"I") i2=i2+1} s.push("A")}
+        else {qerror("unsupported dataflow opcode "+str(op))}
+        var height=0 for k2 in s {height=height+qslots(k2)}
+        if height>m["stack"] {qerror("max_stack exceeded")}
+        for dest in row["targets"] {qmerge(states,work,dest,l,s)}
+        if row["fall"] {qmerge(states,work,row["next"],l,s)}
+    }
+    m["flowStates"]=states m["flowChecked"]=True
+}
+func verifyFile(c) {
+    qclass(c)
+    for k in c["methods"].keys() {var m=c["methods"][k] if m["code"]!=null {qflow(c,m)}}
+    showln("Verified supported bytecode categories: "+c["name"])
+}

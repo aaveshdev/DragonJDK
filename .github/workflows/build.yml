@@ -1,0 +1,71 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DRAGON_VERSION: 1.0.9
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Dragon
+        run: |
+          curl -fsSL -o dragon.zip "https://github.com/aaveshdev/dragon/releases/download/v$DRAGON_VERSION/Dragon_v${DRAGON_VERSION}_Linux_x86_64_gnu.zip"
+          unzip -q dragon.zip -d "$RUNNER_TEMP/dragon"
+          bash "$RUNNER_TEMP/dragon/install.sh"
+          echo "$HOME/.dragon" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          sh build.sh linux-x64
+          sh build.sh linux-arm64
+          sh build.sh windows-x64
+
+      - name: Test
+        run: |
+          python3 tests/check.py --require-reference
+          python3 tests/advanced.py --require-reference
+          python3 tests/milestone.py --require-reference --require-jni
+          python3 tests/executables.py
+
+      - name: Pack
+        run: |
+          version=$(bin/java --version | cut -d' ' -f2)
+          mkdir release
+          for target in linux-x64 linux-arm64 windows-x64; do
+            name="DragonJDK-$version-$target"
+            folder="$RUNNER_TEMP/$name"
+            mkdir "$folder"
+            if [ "$target" = linux-x64 ]; then cp -r bin "$folder/"; else cp -r "dist/$target/bin" "$folder/"; fi
+            cp -r README.md LICENSE assets examples tools "$folder/"
+            (cd "$RUNNER_TEMP" && zip -qr "$GITHUB_WORKSPACE/release/$name.zip" "$name")
+          done
+          (cd release && sha256sum -- *.zip > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DragonJDK
+          path: release
+
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --draft --title "DragonJDK $GITHUB_REF_NAME" --generate-notes

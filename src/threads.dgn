@@ -1,0 +1,81 @@
+// Java Thread/Runnable integration using Dragon's native OS-backed workers.
+// Dragon serializes access to dynamic heap values; workers interleave when
+// they yield or block. This is not a full Java Memory Model implementation.
+import "thread"
+import "ffi"
+var JVThreaded=False var JVContexts={} var JVMain={"depth":0,"thrown":null,"token":1} var JVThreadLib=null var JVNextToken=2 var JVWorkers=[]
+func jvThreadID() {
+    if JVThreadLib==null {
+        if os.family()=="windows" {JVThreadLib=ffi.loadlib("kernel32.dll") ffi.def(JVThreadLib,"GetCurrentThreadId","u32",[])}
+        else {JVThreadLib=ffi.loadlib("libc.so.6") ffi.def(JVThreadLib,"pthread_self","ptr",[])}
+        if JVThreadLib==null {jfail("thread identity unavailable")}
+    }
+    return str(os.family()=="windows"?ffi.call(JVThreadLib,"GetCurrentThreadId"):ffi.call(JVThreadLib,"pthread_self"))
+}
+func vcontext() {
+    if not JVThreaded {return JVMain}
+    var id=jvThreadID() var ctx=JVContexts[id]
+    if ctx==null {ctx={"depth":0,"thrown":null,"token":JVNextToken} JVNextToken=JVNextToken+1 JVContexts[id]=ctx}
+    return ctx
+}
+func jvEnableThreads() {
+    if not JVThreaded {JVContexts[jvThreadID()]=JVMain JVThreaded=True}
+}
+func jvThreadWorker(obj) {
+    var ctx=vcontext()
+    try {vinvoke("java/lang/Thread","run","()V",obj,[],182)}
+    catch(workerError) {
+        if ctx["thrown"]!=null {showln("Uncaught worker exception: "+ctx["thrown"]["class"].replace("/","."))}
+        else {showln("DragonJDK worker: "+str(workerError))}
+    }
+    ctx["thrown"]=null obj["alive"]=False return null
+}
+func jvThreadAPI(owner,n,d,recv,args) {
+    if owner!="java/lang/Thread" {return [False,null]}
+    if n=="sleep" and d=="(J)V" {
+        var delay=vlong(args[0]) if delay<0 {vthrow("IllegalArgumentException","negative timeout")}
+        sleep(delay/1000.0) return [True,null]
+    }
+    if n=="yield" and d=="()V" {sleep(0.001) return [True,null]}
+    if n=="<init>" and (d=="()V" or d=="(Ljava/lang/Runnable;)V") {
+        recv["target"]=len(args)==0?null:args[0] recv["started"]=False recv["alive"]=False recv["job"]=null
+        return [True,null]
+    }
+    if n=="run" and d=="()V" {
+        if recv["target"]!=null {vinvoke("java/lang/Runnable","run","()V",recv["target"],[],185)}
+        return [True,null]
+    }
+    if n=="start" and d=="()V" {
+        if recv["started"]==True {vthrow("IllegalThreadStateException",null)}
+        jvEnableThreads() recv["started"]=True recv["alive"]=True
+        recv["job"]=thread.spawn(jvThreadWorker,[recv]) JVWorkers.push(recv["job"])
+        return [True,null]
+    }
+    if n=="join" and d=="()V" {
+        if recv["job"]!=null {var result=await recv["job"]}
+        return [True,null]
+    }
+    if n=="isAlive" and d=="()Z" {return [True,recv["alive"]==True?1:0]}
+    return [False,null]
+}
+func jvJoinAll() {var i=0 while i<len(JVWorkers) {var result=await JVWorkers[i] i=i+1}}
+func jvMonitorEnter(obj) {
+    vnull(obj) if typeof(obj)!="map" {jfail("monitors on this reference kind unsupported")}
+    var token=vcontext()["token"]
+    while obj["monitorOwner"]!=null and obj["monitorOwner"]!=token {sleep(0.001)}
+    if obj["monitorOwner"]==token {obj["monitorDepth"]=obj["monitorDepth"]+1}
+    else {obj["monitorOwner"]=token obj["monitorDepth"]=1}
+}
+func jvMonitorExit(obj) {
+    vnull(obj)
+    if typeof(obj)!="map" or obj["monitorOwner"]!=vcontext()["token"] {vthrow("IllegalMonitorStateException",null)}
+    obj["monitorDepth"]=obj["monitorDepth"]-1
+    if obj["monitorDepth"]==0 {obj["monitorOwner"]=null}
+}
+func jvExecMethod(c,m,locals) {
+    if (m["flags"]&32)==0 {return vexec(c,m,locals)}
+    var lock=(m["flags"]&8)!=0?vclassObject(c["name"]):locals[0]
+    jvMonitorEnter(lock)
+    try {var value=vexec(c,m,locals) jvMonitorExit(lock) return value}
+    catch(syncError) {jvMonitorExit(lock) raise syncError}
+}

@@ -1,0 +1,108 @@
+import "common" as *
+import "parser" as *
+import "compiler" as *
+import "classfile" as *
+import "deflate" as *
+import "jars" as *
+import "verify" as *
+import "jit" as *
+import "threads" as *
+import "reflect" as *
+import "jni" as *
+import "devtools" as *
+import "vm" as *
+import "native" as *
+import "executable" as *
+func usage() {
+    showln("DragonJDK 0.1.0 — independent Java tools in Dragon")
+    showln("javac [-cp directory:archive.jar] [-d out] file.java ...")
+    showln("java [-cp directory:archive.jar] Main [args...]")
+    showln("java -jar archive.jar [args...]")
+    showln("jexe [--native] --main Main -o program [--target linux-x64] file.java ...")
+    showln("jexe --jar app.jar -o program [--target linux-x64]")
+    showln("javap [-c] file.class")
+    showln("jar cfe archive.jar Main -C directory .")
+    showln("jar tf archive.jar")
+    showln("verify file.class ... | jdeps file.class ...")
+    showln("javadoc [-d out] file.java ...")
+    showln("java [--jit] [--boot-path directory] [-cp classpath] Main")
+}
+func main() {
+    var args=argv
+    if len(args)==0 {usage() return 0}
+    var mode=args[0]
+    if mode=="--help" or mode=="--version" {usage() return 0}
+    if len(args)>=2 and (args[1]=="--version" or args[1]=="-version") {showln("DragonJDK 0.1.0") return 0}
+    if mode=="jexe" {jexe(args.slice(1,len(args)))}
+    elif mode=="javac" {
+        var out="." var sources=[] var cp=["."] var boot=[] var i=1
+        while i<len(args) {
+            if args[i]=="-d" {i=i+1 if i>=len(args) {jfail("missing -d argument")} out=args[i]}
+            elif args[i]=="--boot-path" {i=i+1 if i>=len(args) {jfail("missing boot path")} boot.push(args[i])}
+            elif ["-cp","-classpath","--class-path"].contains(args[i]) {
+                i=i+1 if i>=len(args) {jfail("missing classpath")}
+                cp=[] for p2 in args[i].split(os.family()=="windows"?";":":") {if p2.ends_with(".jar") {cp.push(zread(jread(p2)))} else {cp.push(p2==""?".":p2)}}
+            }
+            elif args[i].ends_with(".java") {sources.push(args[i])}
+            else {jfail("unsupported javac option "+args[i])}
+            i=i+1
+        }
+        jappend(boot,cp) compileJava(sources,out,boot)
+    } elif mode=="java" {
+        var paths=["."] var jars=[] var boot=[] var index=1
+        while index<len(args) {
+            if args[index]=="--jit" {JITEnabled=True index=index+1}
+            elif args[index]=="--jit-stats" {JITEnabled=True JITStats=True index=index+1}
+            elif args[index]=="--boot-path" {index=index+1 if index>=len(args) {jfail("missing boot path")} boot.push(args[index]) index=index+1}
+            elif ["-cp","-classpath","--class-path"].contains(args[index]) {
+                index=index+1 if index>=len(args) {jfail("missing classpath")}
+                paths=[] var sep=os.family()=="windows"?";":":"
+                for p in args[index].split(sep) {if p.ends_with(".jar") {paths.push(zread(jread(p)))} else {paths.push(p==""?".":p)}}
+                index=index+1
+            } else {break}
+        }
+        if index>=len(args) {jfail("missing main class")}
+        var name=args[index] index=index+1
+        if name=="-jar" {
+            if index>=len(args) {jfail("missing JAR")}
+            var entries=zread(jread(args[index])) index=index+1
+            name=manifestMain(entries) paths=[] jars=[entries]
+        }
+        jappend(boot,paths) runJava(name,args.slice(index,len(args)),boot,jars) jvJoinAll() jitFinish() jniFinish()
+    } elif mode=="jdeps" {
+        if len(args)<2 {jfail("jdeps expects class files")}
+        for p3 in args.slice(1,len(args)) {jdepsSimple(readClass(jread(p3)))}
+    } elif mode=="javadoc" {
+        var outp="docs" var files=[] var i=1
+        while i<len(args) {
+            if args[i]=="-d" {i=i+1 if i>=len(args) {jfail("missing -d argument")} outp=args[i]}
+            elif args[i].ends_with(".java") {files.push(args[i])}
+            else {jfail("unsupported javadoc option "+args[i])}
+            i=i+1
+        }
+        if len(files)==0 {jfail("javadoc expects source files")}
+        javadocSimple(files,outp)
+    } elif mode=="verify" {
+        if len(args)<2 {jfail("verify expects class files")}
+        for f in args.slice(1,len(args)) {verifyFile(readClass(jread(f)))}
+    } elif mode=="javap" {
+        var dis=len(args)==3 and args[1]=="-c"
+        if not dis and len(args)!=2 {jfail("javap expects one .class file")}
+        jinspect(readClass(jread(args[dis?2:1])),dis)
+    } elif mode=="jar" {
+        if len(args)==3 and args[1]=="tf" {
+            var contents=zread(jread(args[2])) for n in contents.keys() {showln(n)}
+        } elif len(args)==6 and args[1]=="cf" and args[3]=="-C" {
+            var z0={} zcollect(z0,args[4],args[5])
+            if z0["META-INF/MANIFEST.MF"]==null {z0["META-INF/MANIFEST.MF"]=bytes("Manifest-Version: 1.0\r\n\r\n")}
+            jwrite(args[2],zbuild(z0))
+        } elif len(args)==7 and args[1]=="cfe" and args[4]=="-C" {
+            var z={} zcollect(z,args[5],args[6])
+            if args[3].contains("\r") or args[3].contains("\n") {jfail("invalid Main-Class")}
+            z["META-INF/MANIFEST.MF"]=bytes("Manifest-Version: 1.0\r\nMain-Class: "+args[3]+"\r\n\r\n")
+            jwrite(args[2],zbuild(z))
+        } else {jfail("use jar cfe archive.jar Main -C directory . or jar tf archive.jar")}
+    } else {jfail("unknown command "+mode)}
+    return 0
+}
+try {main()} catch(jdk_error_top) {if vcontext()["thrown"]!=null {var ex=vcontext()["thrown"] showln("Exception: "+ex["class"].replace("/",".")+(ex["message"]==null?"":": "+ex["message"]))} else {showln("DragonJDK: "+str(jdk_error_top))} exit(1)}

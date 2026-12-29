@@ -1,0 +1,915 @@
+var CExtra=[] var CLambdaSeq=0 var JCP=[] var CH=[] var CFIN=[]
+import "net"
+var JC={} var CC=null var CM=null var CP=[] var CPM={} var CB=[] var CL={} var CN=0 var LOOPS=[]
+var JB={}
+func csig(types,r) {var s="(" for t in types {s=s+t} return s+")"+r}
+func cmethodDesc(m) {var p=[] for v in m["params"] {p.push(jerase(v[0]))} return csig(p,jerase(m["ret"]))}
+func cmethodSig(m) {var p=[] for v in m["params"] {p.push(v[0])} return jsigPrefix(m["typeparams"])+csig(p,m["ret"])}
+func cannValue(out,v) {
+    var kind=v[0]
+    if kind=="literal" {
+        var t=v[1] var value=v[2] var tag=t=="Ljava/lang/String;"?"s":t
+        if not ["s","B","C","D","F","I","J","S","Z"].contains(tag) {jfail("invalid annotation value")}
+        jbyte(out,ord(tag)) jshort(out,tag=="s"?cutf(value):tag=="J"?clong(value):tag=="D"?cdouble(value):tag=="F"?cfloat(value):cint(value))
+    } elif kind=="enum" {jbyte(out,101) jshort(out,cutf(v[1])) jshort(out,cutf(v[2]))}
+    elif kind=="class" {jbyte(out,99) jshort(out,cutf(v[1]))}
+    elif kind=="annotation" {jbyte(out,64) cannOne(out,v[1])}
+    elif kind=="array" {jbyte(out,91) jshort(out,len(v[1])) for item in v[1] {cannValue(out,item)}}
+    else {jfail("unknown annotation value")}
+}
+func cannOne(out,a) {
+    jshort(out,cutf(a[0])) jshort(out,len(a[1]))
+    for item in a[1] {jshort(out,cutf(item[0])) cannValue(out,item[1])}
+}
+func cannRetention(type0) {
+    if ["Ljava/lang/Override;","Ljava/lang/SuppressWarnings;"].contains(type0) {return "SOURCE"}
+    if ["Ljava/lang/Deprecated;","Ljava/lang/annotation/Retention;","Ljava/lang/annotation/Target;","Ljava/lang/annotation/Documented;","Ljava/lang/annotation/Inherited;","Ljava/lang/annotation/Repeatable;","Ljava/lang/FunctionalInterface;"].contains(type0) {return "RUNTIME"}
+    var cls=clook(jclassOf(type0))
+    if cls!=null and cls["annotations"]!=null {
+        for ann in cls["annotations"] {if ann[0]=="Ljava/lang/annotation/Retention;" and len(ann[1])==1 {var v=ann[1][0][1] if v[0]=="enum" {return v[2]}}}
+    }
+    return "CLASS"
+}
+func cannAttrs(annotations,defaultVal) {
+    var out=[] var count=0 var visible=[] var invisible=[]
+    if annotations!=null {for ann in annotations {var retention=cannRetention(ann[0]) if retention=="RUNTIME" {visible.push(ann)} elif retention!="SOURCE" {invisible.push(ann)}}}
+    for pair in [["RuntimeVisibleAnnotations",visible],["RuntimeInvisibleAnnotations",invisible]] {
+        if len(pair[1])==0 {continue}
+        var data=[] jshort(data,len(pair[1])) for a in pair[1] {cannOne(data,a)}
+        jshort(out,cutf(pair[0])) jint(out,len(data)) jappend(out,data) count=count+1
+    }
+    if defaultVal!=null {var data2=[] cannValue(data2,defaultVal) jshort(out,cutf("AnnotationDefault")) jint(out,len(data2)) jappend(out,data2) count=count+1}
+    return [count,out]
+}
+func csignature(a,s) {jshort(a,cutf("Signature")) jint(a,2) jshort(a,cutf(s))}
+func cclassVars(c) {return c==null or c["typeparams"]==null?[]:c["typeparams"]}
+func ctypeSelf() {
+    var name="L"+CC["name"] var vars=cclassVars(CC)
+    if len(vars)==0 {return name+";"}
+    var t=name+"<" for v in vars {t=t+"T"+v+";"} return t+">;"
+}
+func cbindings(owner,recvType) {
+    var map0={} if recvType==null {return map0}
+    var vars=cclassVars(clook(owner)) var args=jtypeArgs(recvType)
+    if len(vars)==len(args) {var i=0 for v in vars {map0[v]=args[i] i=i+1}}
+    return map0
+}
+func cgenericField(field,recvType) {
+    if recvType==null {return field["type"]}
+    return jsubst(field["type"],cbindings(field["owner"],recvType))
+}
+func ccastResult(raw,typed) {
+    if jerase(raw)!=jerase(typed) and jtypeRef(typed) and jtypeRef(raw) {cop(192,cclass(jclassOf(typed)))}
+    return typed
+}
+func ctypeArgsFor(owner,methodName,desc,recvType) {
+    var sig=jdescParts(desc) var ts=sig[0] var rt=sig[1]
+    if recvType==null {return [ts,rt]}
+    var args=jtypeArgs(recvType) var ob="Ljava/lang/Object;"
+    if len(args)==1 and ["java/util/ArrayList","java/util/List","java/util/Collection","java/util/Iterator","java/lang/Iterable"].contains(owner) {
+        if ["get","set","remove","next"].contains(methodName) and rt==ob {rt=args[0]}
+        if methodName=="add" or methodName=="set" {var i=0 while i<len(ts) {if ts[i]==ob {ts[i]=args[0]} i=i+1}}
+        if methodName=="iterator" {rt="Ljava/util/Iterator<"+args[0]+">;"}
+    }
+    if len(args)==2 and ["java/util/Map","java/util/HashMap","java/util/LinkedHashMap"].contains(owner) {
+        if rt==ob {rt=args[1]}
+        if methodName=="put" or methodName=="getOrDefault" {ts=[args[0],args[1]]}
+    }
+    if jfunctional(owner)!=null and len(args)>0 {
+        if owner=="java/util/function/Function" and len(args)==2 {ts=[args[0]] rt=args[1]}
+        elif owner=="java/util/function/Supplier" {rt=args[0]}
+        elif owner=="java/util/function/Consumer" or owner=="java/util/function/Predicate" {ts=[args[0]]}
+    }
+    return [ts,rt]
+}
+func cpool(key,data) {
+    if CPM[key]!=null {return CPM[key]}
+    if len(CP)>=65534 {jfail("constant pool overflow")}
+    CP.push(data) var n=len(CP) CPM[key]=n return n
+}
+func cutf(s) {var b=[1] var a=jutf(s) if len(a)>65535 {jfail("UTF constant too long")} jshort(b,len(a)) jappend(b,a) return cpool("u:"+s,b)}
+func cclass(s) {var b=[7] jshort(b,cutf(s)) return cpool("c:"+s,b)}
+func cstring(s) {var b=[8] jshort(b,cutf(s)) return cpool("s:"+s,b)}
+func clong(n) {
+    var key="j:"+str(n)
+    if CPM[key]!=null {return CPM[key]}
+    if len(CP)>=65533 {jfail("constant pool overflow")}
+    var b=[5] jint(b,n>>32) jint(b,n)
+    CP.push(b) var ix=len(CP) CP.push(null) CPM[key]=ix return ix
+}
+func cdouble(n) {
+    var bits=net.f64_bytes(n) var key="d:"+str(bits)
+    if CPM[key]!=null {return CPM[key]}
+    if len(CP)>=65533 {jfail("constant pool overflow")}
+    var b=[6] jappend(b,bits) CP.push(b) var ix=len(CP) CP.push(null) CPM[key]=ix return ix
+}
+func cfloat(n) {var bits=jf32Bits(n) var b=[4] jint(b,bits) return cpool("f:"+str(bits),b)}
+func cint(n) {var b=[3] jint(b,n) return cpool("i:"+str(n),b)}
+func cpNameType(n,d) {var b=[12] jshort(b,cutf(n)) jshort(b,cutf(d)) return cpool("nt:"+n+":"+d,b)}
+func cref(t,owner,n,d) {var b=[t] jshort(b,cclass(owner)) jshort(b,cpNameType(n,d)) return cpool(str(t)+":"+owner+":"+n+":"+d,b)}
+func co(n) {jbyte(CB,n)}
+func cw(n) {jshort(CB,n)}
+func cop(n,k) {co(n) cw(k)}
+func cjump(op) {var i=len(CB) co(op) cw(0) return i}
+func cpatch(i,dest) {
+    var n=dest-i if n< -32768 or n>32767 {jfail("branch exceeds 16-bit range")}
+    CB[i+1]=(n>>8)&255 CB[i+2]=n&255
+}
+func cgo(dst) {var i=cjump(167) cpatch(i,dst)}
+func cconst(t,n) {
+    if t=="null" {co(1)}
+    elif t=="Ljava/lang/String;" {cop(19,cstring(n))}
+    elif t=="J" {if n==0 or n==1 {co(9+n)} else {cop(20,clong(n))}}
+    elif t=="D" {cop(20,cdouble(n))}
+    elif t=="F" {cop(19,cfloat(n))}
+    elif n>=-1 and n<=5 {co(3+n)}
+    elif n>=-128 and n<=127 {co(16) co(n)}
+    elif n>=-32768 and n<=32767 {cop(17,n)}
+    else {cop(19,cint(n))}
+}
+func ccheck(a,b) {if not jtypeOK(a,b) {jfail("type mismatch: expected "+a+", found "+b)}}
+func ccompatible(t,a) {
+    if jtypeOK(t,a) {return True}
+    if jtypeRef(t) and not jtypeRef(a) and jwrapper(a)!=null {return jerase(t)=="Ljava/lang/Object;" or jclassOf(t)==jwrapper(a)}
+    if not jtypeRef(t) and jtypeRef(a) and junboxType(jclassOf(a))!=null {return jtypeOK(t,junboxType(jclassOf(a)))}
+    return False
+}
+func cconvert(t,a) {
+    if jtypeRef(t) and not jtypeRef(a) and ccompatible(t,a) {var owner=jwrapper(a) cop(184,cref(10,owner,"valueOf","("+a+")L"+owner+";")) return null}
+    if not jtypeRef(t) and jtypeRef(a) and ccompatible(t,a) {var owner2=jclassOf(a) var primitive=junboxType(owner2) cop(182,cref(10,owner2,jvalueMethod(primitive),"()"+primitive)) a=primitive}
+    ccheck(t,a) if t=="J" and a!="J" {co(133)} elif t=="F" and a!="F" {co(a=="J"?137:134)} elif t=="D" and a!="D" {co(a=="J"?138:a=="F"?141:135)}}
+func cval(e,t) {
+    if e[0]=="lambda" {return cemitLambda(e,t)}
+    if e[0]=="new" and e[1].contains("<>;") {
+        var args=jtypeArgs(t)
+        if len(args)==0 {jfail("diamond requires parameterized target")}
+        var full="L"+jclassOf(e[1])+"<" for x in args {full=full+x} e=["new",full+">;",e[2]]
+    }
+    var a=ce(e)
+    if e[0]=="lit" and a=="I" and ((t=="B" and e[2]>=-128 and e[2]<=127) or (t=="S" and e[2]>=-32768 and e[2]<=32767) or (t=="C" and e[2]>=0 and e[2]<=65535)) {return t}
+    cconvert(t,a) return t
+}
+func cnum(t) {if not jnumeric(t) {jfail("expected integer, found "+t)}}
+func cload(t,i) {co(jtypeRef(t)?25:t=="J"?22:t=="D"?24:t=="F"?23:21) co(i)}
+func cstore(t,i) {co(jtypeRef(t)?58:t=="J"?55:t=="D"?57:t=="F"?56:54) co(i)}
+func clocal(n,t) {
+    if CL[n]!=null {jfail("duplicate local "+n)}
+    if t=="V" or CN>=255 {jfail("invalid or excessive locals")}
+    var x=[t,CN] CN=CN+(t=="J" or t=="D"?2:1) CL[n]=x return x
+}
+func cscope() {var m={} for k in CL.keys() {m[k]=CL[k]} return m}
+func cclassname(n) {
+    if CC["imports"][n]!=null {return CC["imports"][n]}
+    if ["String","Object","Math","System","Integer","Long","Double","Float","Boolean","Byte","Short","Character","Class","Runnable","Thread","Deprecated","Override","SuppressWarnings","StringBuilder","Throwable","Exception","RuntimeException","ArithmeticException","NullPointerException","IllegalArgumentException","NumberFormatException","IndexOutOfBoundsException","ArrayIndexOutOfBoundsException","NegativeArraySizeException","ClassCastException","IllegalStateException","ArrayStoreException","StringIndexOutOfBoundsException"].contains(n) {return "java/lang/"+n}
+    if CC["pkg"]!="" {return CC["pkg"]+"/"+n}
+    return n
+}
+func clook(owner) {
+    if JC[owner]!=null {return JC[owner]}
+    var data=null
+    for p in JCP {
+        if typeof(p)=="map" {if p[owner+".class"]!=null {data=p[owner+".class"] break}}
+        else {var f=path.join(p,owner+".class") if file.exists(f) {data=jread(f) break}}
+    }
+    if data==null {return null}
+    var raw=readClass(data) if raw["name"]!=owner {jfail("classpath name mismatch")}
+    var typevars=[] if raw["attrs"]["Signature"]!=null {typevars=jsigParams([rutf(raw["cp"],ru([raw["attrs"]["Signature"],0],2)),0])}
+    var fields=[] var methods=[]
+    for k in raw["fields"].keys() {var f2=raw["fields"][k] var ty=f2["desc"] if f2["attrs"]["Signature"]!=null {var fsig=rutf(raw["cp"],ru([f2["attrs"]["Signature"],0],2)) if jerase(fsig)==ty {ty=fsig}} fields.push({"name":k,"type":ty,"flags":f2["flags"],"owner":owner})}
+    for k2 in raw["methods"].keys() {
+        var m=raw["methods"][k2] var d=jdescParts(m["desc"]) var params=[] var mv=[]
+        if m["attrs"]["Signature"]!=null {
+            var parsed=jsigMethod(rutf(raw["cp"],ru([m["attrs"]["Signature"],0],2)))
+            var erased=[] for t in parsed[0] {erased.push(jerase(t))}
+            if csig(erased,jerase(parsed[1]))==m["desc"] {d=parsed mv=parsed[2]}
+        }
+        for t in d[0] {params.push([t,"p"+str(len(params))])}
+        methods.push({"name":m["name"],"ret":d[1],"params":params,"flags":m["flags"],"body":null,"typeparams":mv})
+    }
+    var c={"name":owner,"fields":fields,"methods":methods,"flags":raw["flags"],"parent":raw["parent"],"interfaces":raw["interfaces"],"external":True,"typeparams":typevars}
+    JC[owner]=c return c
+}
+func cancestry(owner) {
+    var pending=[owner] var result=[] var seen={}
+    while len(pending)>0 {
+        var n=pending.pop() if n==null or seen[n]!=null {continue}
+        seen[n]=1 result.push(n)
+        var c=clook(n)
+        if c!=null {for i in c["interfaces"] {pending.push(i)} if c["parent"]!=null {pending.push(c["parent"])}}
+        else {var b=jbuiltinParent(n) for i in jbuiltinInterfaces(n) {pending.push(i)} if b!=null {pending.push(b)}}
+    }
+    return result
+}
+func csubclass(child,parent) {return cancestry(child).contains(parent)}
+func cfield(owner,n) {
+    if owner=="java/lang/System" and n=="out" {return {"name":"out","type":"Ljava/io/PrintStream;","flags":9,"owner":owner}}
+    for o in cancestry(owner) {
+        var c=clook(o) if c==null {continue}
+        for f in c["fields"] {
+            if f["name"]==n {
+                if o!=CC["name"] and (f["flags"]&2)!=0 {jfail("private field "+n)}
+                return f
+            }
+        }
+    }
+    jfail("unknown field "+owner+"."+n)
+}
+func cstatic(m) {return (m["flags"]&8)!=0}
+func cthis() {if cstatic(CM) {jfail("instance access from static method")} cload("Ljava/lang/Object;",0)}
+func ctypename(e) {var old=CB CB=[] var t=ce(e) CB=old return t}
+func cowner(e) {
+    if e[0]=="var" and CL[e[1]]==null and e[1]!="this" and e[1]!="super" {
+        var n=cclassname(e[1])
+        if clook(n)!=null or jbuiltinParent(n)!=null or ["java/util/Arrays","java/lang/System","java/lang/Math","java/lang/Integer","java/lang/Long","java/lang/Double","java/lang/String","java/lang/Object","java/lang/StringBuilder"].contains(n) {return [n,True,null]}
+    }
+    var t=ctypename(e)
+    if not jtypeRef(t) or t=="null" or t.starts_with("[") {jfail("expected object receiver")}
+    return [jclassOf(t),False,t]
+}
+func cbuiltin(owner,n,d,stat) {JB[owner+"."+n+d]=stat?9:1}
+func cinitBuiltins() {
+    cbuiltin("java/lang/System","load","(Ljava/lang/String;)V",True)
+    for t in ["I","J","D","F","Z","C","B","S"] {
+        var owner=jwrapper(t)
+        cbuiltin(owner,"valueOf","("+t+")L"+owner+";",True)
+        cbuiltin(owner,jvalueMethod(t),"()"+t,False)
+        cbuiltin(owner,"toString","()Ljava/lang/String;",False)
+        cbuiltin(owner,"equals","(Ljava/lang/Object;)Z",False)
+    }
+    cbuiltin("java/lang/Object","getClass","()Ljava/lang/Class;",False)
+    cbuiltin("java/lang/Class","forName","(Ljava/lang/String;)Ljava/lang/Class;",True)
+    for n in ["getName","getSimpleName"] {cbuiltin("java/lang/Class",n,"()Ljava/lang/String;",False)}
+    for n in ["isPrimitive","isArray","isInterface"] {cbuiltin("java/lang/Class",n,"()Z",False)}
+    cbuiltin("java/lang/Class","getSuperclass","()Ljava/lang/Class;",False)
+    cbuiltin("java/lang/Class","isAssignableFrom","(Ljava/lang/Class;)Z",False)
+    cbuiltin("java/lang/Class","isAnnotationPresent","(Ljava/lang/Class;)Z",False)
+    cbuiltin("java/lang/Class","isAnnotation","()Z",False)
+    cbuiltin("java/lang/reflect/Method","isAnnotationPresent","(Ljava/lang/Class;)Z",False)
+    cbuiltin("java/lang/Class","isInstance","(Ljava/lang/Object;)Z",False)
+    cbuiltin("java/lang/Class","getDeclaredMethods","()[Ljava/lang/reflect/Method;",False)
+    cbuiltin("java/lang/Class","getDeclaredMethod","(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",False)
+    cbuiltin("java/lang/reflect/Method","getName","()Ljava/lang/String;",False)
+    cbuiltin("java/lang/reflect/Method","getModifiers","()I",False)
+    cbuiltin("java/lang/reflect/Method","getReturnType","()Ljava/lang/Class;",False)
+    cbuiltin("java/lang/reflect/Method","getParameterTypes","()[Ljava/lang/Class;",False)
+    cbuiltin("java/lang/reflect/Method","invoke","(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",False)
+
+    cbuiltin("java/lang/Thread","<init>","()V",False)
+    cbuiltin("java/lang/Thread","<init>","(Ljava/lang/Runnable;)V",False)
+    for name in ["start","join","run"] {cbuiltin("java/lang/Thread",name,"()V",False)}
+    cbuiltin("java/lang/Thread","isAlive","()Z",False)
+    cbuiltin("java/lang/Thread","sleep","(J)V",True)
+    cbuiltin("java/lang/Thread","yield","()V",True)
+
+    for name in ["java/lang/Runnable","java/util/function/IntUnaryOperator","java/util/function/IntBinaryOperator","java/util/function/IntSupplier","java/util/function/IntConsumer","java/util/function/Supplier","java/util/function/Function","java/util/function/Consumer","java/util/function/Predicate"] {var f=jfunctional(name) cbuiltin(name,f[0],f[1],False)}
+
+    var st="Ljava/lang/String;" var sb="Ljava/lang/StringBuilder;" var ob="Ljava/lang/Object;"
+    for t in ["I","J","D","F","Z","C",st,ob] {
+        cbuiltin("java/io/PrintStream","println",csig([t],"V"),False)
+        cbuiltin("java/io/PrintStream","print",csig([t],"V"),False)
+        cbuiltin("java/lang/StringBuilder","append",csig([t],sb),False)
+    }
+    cbuiltin("java/io/PrintStream","println","()V",False)
+    for cls in ["java/lang/Object","java/lang/StringBuilder"] {cbuiltin(cls,"<init>","()V",False)}
+    cbuiltin("java/lang/Object","equals","("+ob+")Z",False)
+    cbuiltin("java/lang/Object","toString","()"+st,False)
+    cbuiltin("java/lang/String","compareTo","("+st+")I",False)
+    cbuiltin("java/lang/String","toString","()"+st,False)
+    cbuiltin("java/lang/String","trim","()"+st,False)
+    cbuiltin("java/lang/String","contains","(Ljava/lang/CharSequence;)Z",False)
+    cbuiltin("java/lang/String","replace","(CC)"+st,False)
+    for owner in ["java/util/ArrayList","java/util/HashMap","java/util/LinkedHashMap"] {
+        cbuiltin(owner,"<init>","()V",False)
+        cbuiltin(owner,"<init>","(I)V",False)
+    }
+    for owner2 in ["java/util/ArrayList","java/util/List","java/util/Collection"] {
+        cbuiltin(owner2,"size","()I",False)
+        cbuiltin(owner2,"isEmpty","()Z",False)
+        cbuiltin(owner2,"clear","()V",False)
+        cbuiltin(owner2,"add","("+ob+")Z",False)
+        cbuiltin(owner2,"contains","("+ob+")Z",False)
+        cbuiltin(owner2,"remove","("+ob+")Z",False)
+        cbuiltin(owner2,"iterator","()Ljava/util/Iterator;",False)
+    }
+    for owner3 in ["java/util/ArrayList","java/util/List"] {
+        cbuiltin(owner3,"get","(I)"+ob,False)
+        cbuiltin(owner3,"set","(I"+ob+")"+ob,False)
+        cbuiltin(owner3,"add","(I"+ob+")V",False)
+        cbuiltin(owner3,"remove","(I)"+ob,False)
+        cbuiltin(owner3,"indexOf","("+ob+")I",False)
+    }
+    for owner4 in ["java/util/HashMap","java/util/LinkedHashMap","java/util/Map"] {
+        cbuiltin(owner4,"size","()I",False)
+        cbuiltin(owner4,"isEmpty","()Z",False)
+        cbuiltin(owner4,"clear","()V",False)
+        cbuiltin(owner4,"put","("+ob+ob+")"+ob,False)
+        cbuiltin(owner4,"get","("+ob+")"+ob,False)
+        cbuiltin(owner4,"remove","("+ob+")"+ob,False)
+        cbuiltin(owner4,"containsKey","("+ob+")Z",False)
+        cbuiltin(owner4,"containsValue","("+ob+")Z",False)
+        cbuiltin(owner4,"getOrDefault","("+ob+ob+")"+ob,False)
+    }
+    cbuiltin("java/util/Iterator","hasNext","()Z",False)
+    cbuiltin("java/util/Iterator","next","()"+ob,False)
+    cbuiltin("java/util/Objects","equals","("+ob+ob+")Z",True)
+    cbuiltin("java/util/Objects","requireNonNull","("+ob+")"+ob,True)
+    cbuiltin("java/lang/Throwable","getMessage","()"+st,False)
+    cbuiltin("java/lang/Throwable","toString","()"+st,False)
+    cbuiltin("java/lang/String","length","()I",False)
+    cbuiltin("java/lang/String","charAt","(I)C",False)
+    cbuiltin("java/lang/String","equals","(Ljava/lang/Object;)Z",False)
+    cbuiltin("java/lang/String","substring","(I)"+st,False)
+    cbuiltin("java/lang/String","substring","(II)"+st,False)
+    cbuiltin("java/lang/String","concat","("+st+")"+st,False)
+    cbuiltin("java/lang/StringBuilder","toString","()"+st,False)
+    cbuiltin("java/lang/StringBuilder","<init>","("+st+")V",False)
+    for t2 in ["I","J","D","F","Z","C",ob] {cbuiltin("java/lang/String","valueOf",csig([t2],st),True)}
+    cbuiltin("java/lang/String","isEmpty","()Z",False)
+    cbuiltin("java/lang/String","startsWith","("+st+")Z",False)
+    cbuiltin("java/lang/String","endsWith","("+st+")Z",False)
+    cbuiltin("java/lang/String","indexOf","("+st+")I",False)
+    cbuiltin("java/util/Arrays","sort","([I)V",True)
+    cbuiltin("java/util/Arrays","toString","([I)"+st,True)
+    cbuiltin("java/util/Arrays","fill","([II)V",True)
+    cbuiltin("java/lang/Integer","parseInt","("+st+")I",True)
+    cbuiltin("java/lang/Integer","toString","(I)"+st,True)
+    cbuiltin("java/lang/Math","abs","(I)I",True)
+    cbuiltin("java/lang/Math","abs","(J)J",True)
+    for n2 in ["min","max"] {cbuiltin("java/lang/Math",n2,"(JJ)J",True)}
+    cbuiltin("java/lang/Long","parseLong","("+st+")J",True)
+    cbuiltin("java/lang/Long","toString","(J)"+st,True)
+    cbuiltin("java/lang/Double","toString","(D)"+st,True)
+    cbuiltin("java/lang/Float","toString","(F)"+st,True)
+    cbuiltin("java/lang/Float","floatToIntBits","(F)I",True)
+    cbuiltin("java/lang/Float","intBitsToFloat","(I)F",True)
+    cbuiltin("java/lang/Float","isNaN","(F)Z",True)
+    cbuiltin("java/lang/Math","abs","(F)F",True)
+    for fn in ["min","max"] {cbuiltin("java/lang/Math",fn,"(FF)F",True)}
+    cbuiltin("java/lang/Math","abs","(D)D",True)
+    for n3 in ["sqrt","sin","cos","floor","ceil","log","exp"] {cbuiltin("java/lang/Math",n3,"(D)D",True)}
+    for n4 in ["min","max","pow"] {cbuiltin("java/lang/Math",n4,"(DD)D",True)}
+    for n in ["min","max"] {cbuiltin("java/lang/Math",n,"(II)I",True)}
+}
+func cfind(owner,n,args) {return cfindTyped(owner,n,args,null)}
+func cfindTyped(owner,n,args,recvType) {
+    var types=[] for e in args {types.push(e[0]=="lambda"?"lambda":ctypename(e))}
+    var candidates=[] var seen={}
+    var owners=n=="<init>"?[owner]:cancestry(owner)
+    for o in owners {
+        var cls=clook(o)
+        if cls!=null {
+            for m in cls["methods"] {
+                if m["name"]==n and (o==CC["name"] or (m["flags"]&2)==0) {
+                    var desc=cmethodDesc(m) if seen[desc]==null {seen[desc]=1 candidates.push([desc,m["flags"],o,m])}
+                }
+            }
+        }
+        for key in JB.keys() {
+            var pre=o+"."+n+"("
+            if key.starts_with(pre) {var desc2=key.substring(len(o+"."+n),len(key)) if seen[desc2]==null {seen[desc2]=1 candidates.push([desc2,JB[key],o])}}
+        }
+        if jexception(o) and n=="<init>" {
+            for desc3 in ["()V","(Ljava/lang/String;)V"] {if seen[desc3]==null {seen[desc3]=1 candidates.push([desc3,1,o])}}
+        }
+    }
+    var best=null var score=-1 var ambiguous=False
+    for cand in candidates {
+        var parts=ctypeArgsFor(cand[2],n,cand[0],recvType) var ts=parts[0] var rt=parts[1]
+        if len(cand)>3 and cand[3]!=null {
+            var bindings=cbindings(cand[2],recvType) var method=cand[3] var mv=method["typeparams"]
+            if mv!=null and len(mv)>0 {
+                var k=0
+                for formal in method["params"] {
+                    var t=formal[0]
+                    if t.starts_with("T") and k<len(types) and mv.contains(t.substring(1,len(t)-1)) and jtypeRef(types[k]) and types[k]!="null" {var key=t.substring(1,len(t)-1) if bindings[key]==null {bindings[key]=types[k]}}
+                    k=k+1
+                }
+            }
+            ts=[] for formal2 in method["params"] {ts.push(jsubst(formal2[0],bindings))}
+            rt=jsubst(method["ret"],bindings)
+        }
+        cand=[cand[0],cand[1],cand[2],ts,rt]
+        if len(ts)!=len(types) {continue}
+        var ok=True var points=0 var i=0
+        while i<len(ts) {
+            if types[i]=="lambda" {if not csamMatches(ts[i],len(args[i][1])) {ok=False break}} elif not ccompatible(ts[i],types[i]) {ok=False break}
+            if ts[i]==types[i] {points=points+1}
+            elif not jtypeOK(ts[i],types[i]) {points=points+0.1}
+            elif ts[i]=="J" {points=points+0.85} elif ts[i]=="F" {points=points+0.7} elif ts[i]=="D" {points=points+0.6}
+            elif ts[i]!="Ljava/lang/Object;" {points=points+0.5}
+            i=i+1
+        }
+        if ok and points>score {best=cand score=points ambiguous=False}
+        elif ok and points==score {ambiguous=True}
+    }
+    if best==null or ambiguous {jfail("missing or ambiguous method "+owner+"."+n+str(types))}
+    return best
+}
+func cprintable(t) {if t=="B" or t=="S" {return "I"}if t=="null" or (jtypeRef(t) and t!="Ljava/lang/String;") {return "Ljava/lang/Object;"} return t}
+func cboolBranch(op) {var a=cjump(op) co(3) var b=cjump(167) cpatch(a,len(CB)) co(4) cpatch(b,len(CB))}
+func csam(t) {
+    if not t.starts_with("L") {return null}
+    var owner=jclassOf(t) var builtin=jfunctional(owner)
+    if builtin!=null {var parts=ctypeArgsFor(owner,builtin[0],builtin[1],t) return [builtin[0],builtin[1],parts[0],parts[1]]}
+    var c=clook(owner)
+    if c==null or (c["flags"]&512)==0 {return null}
+    var found=null var seen={}
+    for base in cancestry(owner) {
+        var cls=clook(base) if cls==null {continue}
+        for m in cls["methods"] {
+            if (m["flags"]&1024)==0 or cstatic(m) {continue}
+            var desc=cmethodDesc(m) var key=m["name"]+desc
+            if seen[key]!=null {continue} seen[key]=1
+            if found!=null {return null}
+            var bindings=cbindings(base,t) var ts=[] for p in m["params"] {ts.push(jsubst(p[0],bindings))}
+            found=[m["name"],desc,ts,jsubst(m["ret"],bindings)]
+        }
+    }
+    return found
+}
+func csamMatches(t,arity) {var sam=csam(t) return sam!=null and len(sam[2])==arity}
+func cusesLocal(node,name) {
+    if typeof(node)!="list" {return False}
+    if len(node)>=2 and node[0]=="var" and len(node)==2 and node[1]==name {return True}
+    for part in node {if typeof(part)=="list" and cusesLocal(part,name) {return True}}
+    return False
+}
+func cchangesLocal(node,name) {
+    if typeof(node)!="list" {return False}
+    if len(node)>=2 and node[0]=="set" and node[1][0]=="var" and node[1][1]==name {return True}
+    for part in node {if typeof(part)=="list" and cchangesLocal(part,name) {return True}}
+    return False
+}
+func cemitLambda(e,t) {
+    var sam=csam(t) if sam==null or len(sam[2])!=len(e[1]) {jfail("lambda requires matching functional interface")}
+    var owner=CC["name"]+"$DragonLambda$"+str(CLambdaSeq) CLambdaSeq=CLambdaSeq+1
+    var fields=[] var captures=[] var ctorParams=[] var ctorStatements=[]
+    if cusesLocal(e[2],"this") or cusesLocal(e[2],"super") {jfail("lambda enclosing this/super capture unsupported")}
+    // Captures are snapshot by value. Restriction: no enclosing this or writes to captured locals.
+    for n in CL.keys() {
+        if e[1].contains(n) or n.starts_with("#") or not cusesLocal(e[2],n) {continue}
+        if cchangesLocal(CM["body"],n) {jfail("lambda capture must be effectively final: "+n)}
+        var ty=CL[n][0] var fieldType=jerase(ty)
+        fields.push({"name":n,"type":ty,"flags":0,"init":null,"owner":owner})
+        ctorParams.push([ty,"#capture"+str(len(captures))])
+        ctorStatements.push(["set",["member",["var","this"],n],"=",["var","#capture"+str(len(captures))]])
+        captures.push([ty,CL[n][1]])
+    }
+    var ctor={"name":"<init>","ret":"V","params":ctorParams,"flags":1,"body":["block",ctorStatements]}
+    var raw=jdescParts(sam[1]) var params=[] var stmts=[] var i=0
+    for n in e[1] {
+        var type0=raw[0][i] var typed=sam[2][i]
+        if type0!=jerase(typed) {
+            params.push([type0,"#lambdaarg"+str(i)])
+            stmts.push(["var",typed,n,["cast",typed,["var","#lambdaarg"+str(i)]]])
+        } else {params.push([typed,n])}
+        i=i+1
+    }
+    if e[3] {jappend(stmts,e[2][1])}
+    elif sam[3]=="V" {stmts.push(["expr",e[2]])}
+    else {stmts.push(["return",e[2]])}
+    var fn={"name":sam[0],"ret":raw[1],"lambdaRet":sam[3],"params":params,"flags":1,"body":["block",stmts]}
+    var cls={"name":owner,"flags":1,"fields":fields,"methods":[ctor,fn],"pkg":CC["pkg"],"imports":CC["imports"],"parent":"java/lang/Object","interfaces":[jclassOf(t)],"typeparams":[]}
+    JC[owner]=cls CExtra.push(owner)
+    cop(187,cclass(owner)) co(89)
+    for capture in captures {cload(capture[0],capture[1])}
+    cop(183,cref(10,owner,"<init>",cmethodDesc(ctor)))
+    return t
+}
+func ce(e) {
+    var tag=e[0]
+    if tag=="lit" {cconst(e[1],e[2]) return e[1]}
+    if tag=="var" {
+        if e[1]=="this" or e[1]=="super" {cthis() return e[1]=="this"?ctypeSelf():"L"+CC["parent"]+";"}
+        var v=CL[e[1]] if v!=null {cload(v[0],v[1]) return v[0]}
+        var f=cfield(CC["name"],e[1])
+        if not cstatic(f) {cthis()}
+        cop(cstatic(f)?178:180,cref(9,f["owner"],e[1],jerase(f["type"]))) return ccastResult(f["type"],cgenericField(f,ctypeSelf()))
+    }
+    if tag=="member" {
+        var recv=e[1] var n=e[2]
+        if n=="class" and recv[0]=="var" {
+            var primitive={"int":"I","long":"J","float":"F","double":"D","boolean":"Z","char":"C","byte":"B","short":"S"}[recv[1]]
+            if primitive!=null {cop(178,cref(9,jwrapper(primitive),"TYPE","Ljava/lang/Class;"))}
+            else {var name=cclassname(recv[1]) if clook(name)==null and jbuiltinParent(name)==null and name!="java/lang/Object" {jfail("unknown class literal "+name)} cop(19,cclass(name))}
+            return "Ljava/lang/Class;"
+        }
+        if n=="length" {
+            if not (recv[0]=="var" and CL[recv[1]]==null and JC[cclassname(recv[1])]!=null) {
+                var at=ctypename(recv)
+                if at.starts_with("[") {ce(recv) co(190) return "I"}
+            }
+        }
+        var own=cowner(recv) var f2=cfield(own[0],n)
+        if own[1]!=cstatic(f2) {jfail("field static/instance mismatch: "+n)}
+        if not own[1] {ce(recv)}
+        cop(own[1]?178:180,cref(9,f2["owner"],n,jerase(f2["type"]))) return ccastResult(f2["type"],cgenericField(f2,own[2]))
+    }
+    if tag=="index" {
+        var arr=ce(e[1]) if not arr.starts_with("[") {jfail("expected array")}
+        var it=ce(e[2]) if it=="J" or it=="D" or it=="F" {jfail("long array index")} cnum(it) var t2=arr.substring(1,len(arr))
+        co(jtypeRef(t2)?50:t2=="J"?47:t2=="D"?49:t2=="F"?48:t2=="Z" or t2=="B"?51:t2=="C"?52:t2=="S"?53:46) return t2
+    }
+    if tag=="array" {
+        var tt=e[1] if tt=="V" {jfail("void array")} var it2=ce(e[2]) if it2=="J" or it2=="D" or it2=="F" {jfail("long array length")} cnum(it2)
+        if jtypeRef(tt) {cop(189,cclass(jclassOf(tt)))}
+        else {co(188) co(tt=="J"?11:tt=="D"?7:tt=="F"?6:tt=="Z"?4:tt=="C"?5:tt=="B"?8:tt=="S"?9:10)}
+        return "["+tt
+    }
+    if tag=="multiarray" {
+        if len(e[2])>255 {jfail("too many array dimensions")}
+        for dim in e[2] {cval(dim,"I")}
+        cop(197,cclass(jerase(e[1]))) co(len(e[2])) return e[1]
+    }
+    if tag=="cast" {
+        var to=e[1] var from=ce(e[2])
+        if jtypeRef(to) and jtypeRef(from) {cop(192,cclass(jclassOf(to))) return to}
+        if to==from {return to}
+        cnum(to) cnum(from)
+        if from=="D" and to!="D" {co(to=="J"?143:to=="F"?144:142)}
+        elif from=="F" and to!="F" {co(to=="D"?141:to=="J"?140:139)}
+        elif from=="J" and to!="J" {co(to=="D"?138:to=="F"?137:136)}
+        elif to=="J" {co(133)}
+        elif to=="D" {co(135)}
+        elif to=="F" {co(134)}
+        if to=="B" {co(145)} elif to=="C" {co(146)} elif to=="S" {co(147)}
+        return to
+    }
+    if tag=="instanceof" {
+        var ft=ce(e[1]) if not jtypeRef(ft) or not jtypeRef(e[2]) {jfail("unsupported instanceof type")}
+        cop(193,cclass(jclassOf(e[2]))) return "Z"
+    }
+    if tag=="ternary" {
+        var ta=ctypename(e[2]) var tb=ctypename(e[3]) var result=ta
+        if ta!=tb {
+            if jnumeric(ta) and jnumeric(tb) {result=ta=="D" or tb=="D"?"D":ta=="F" or tb=="F"?"F":ta=="J" or tb=="J"?"J":"I"}
+            elif jtypeOK(ta,tb) {result=ta} elif jtypeOK(tb,ta) {result=tb}
+            elif jtypeRef(ta) and jtypeRef(tb) {result="Ljava/lang/Object;"} else {jfail("incompatible conditional expressions")}
+        }
+        cval(e[1],"Z") var branch=cjump(153) cval(e[2],result) var done=cjump(167) cpatch(branch,len(CB)) cval(e[3],result) cpatch(done,len(CB)) return result
+    }
+    if tag=="new" {
+        var owner=jclassOf(e[1]) if not e[1].starts_with("L") {jfail("expected class")}
+        var m=cfindTyped(owner,"<init>",e[2],e[1])
+        cop(187,cclass(owner)) co(89)
+        var ats=m[3] var argi=0
+        for a in e[2] {cval(a,ats[argi]) argi=argi+1}
+        cop(183,cref(10,owner,"<init>",m[0])) return e[1]
+    }
+    if tag=="call" {
+        var cal=e[1] var args=e[2] var owner2=CC["name"] var name=null var recv2=null var isstatic=null var recvType=ctypeSelf()
+        if cal[0]=="var" {name=cal[1]}
+        elif cal[0]=="member" {recv2=cal[1] name=cal[2] var o=cowner(recv2) owner2=o[0] isstatic=o[1] recvType=o[2]}
+        else {jfail("unsupported call")}
+        var m2=cfindTyped(owner2,name,args,recvType) var st=(m2[1]&8)!=0
+        if isstatic!=null and st!=isstatic {jfail("method static/instance mismatch")}
+        if not st {if recv2==null {cthis()} else {ce(recv2)}}
+        var ats2=m2[3] var argi2=0
+        for a2 in args {cval(a2,ats2[argi2]) argi2=argi2+1}
+        var decl=clook(m2[2]) var iface=jinterface(m2[2]) or (decl!=null and (decl["flags"]&512)!=0)
+        if iface {cop(185,cref(11,m2[2],name,m2[0])) var slots=1 for t in ats2 {slots=slots+(t=="J" or t=="D"?2:1)} co(slots) co(0)}
+        else {cop(st?184:(m2[1]&2)!=0 or (recv2!=null and recv2[0]=="var" and recv2[1]=="super")?183:182,cref(10,m2[2],name,m2[0]))}
+        return ccastResult(jdescParts(m2[0])[1],m2[4])
+    }
+    if tag=="un" {
+        var t3=ce(e[2]) var op=e[1]
+        if op=="!" {ccheck("Z",t3) cboolBranch(153) return "Z"}
+        cnum(t3)
+        if op=="-" {co(t3=="J"?117:t3=="D"?119:t3=="F"?118:116)}
+        elif op=="~" {if t3=="D" or t3=="F" {jfail("invalid floating bitwise operator")} cconst(t3=="J"?"J":"I",-1) co(t3=="J"?131:130)}
+        return t3=="J" or t3=="D" or t3=="F"?t3:"I"
+    }
+    if tag=="bin" {
+        var op2=e[1]
+        if op2=="&&" or op2=="||" {
+            cval(e[2],"Z") var a3=cjump(op2=="&&"?153:154)
+            cval(e[3],"Z") var b3=cjump(167)
+            cpatch(a3,len(CB)) co(op2=="&&"?3:4) cpatch(b3,len(CB)) return "Z"
+        }
+        var ta=ctypename(e[2]) var tb=ctypename(e[3])
+        if op2=="+" and (ta=="Ljava/lang/String;" or tb=="Ljava/lang/String;") {
+            var own2="java/lang/StringBuilder" var bt="Ljava/lang/StringBuilder;"
+            cop(187,cclass(own2)) co(89) cop(183,cref(10,own2,"<init>","()V"))
+            ce(e[2]) cop(182,cref(10,own2,"append",csig([cprintable(ta)],bt)))
+            ce(e[3]) cop(182,cref(10,own2,"append",csig([cprintable(tb)],bt)))
+            cop(182,cref(10,own2,"toString","()Ljava/lang/String;")) return "Ljava/lang/String;"
+        }
+        var wide=ta=="J" or tb=="J"
+        var real=ta=="D" or tb=="D" var single=not real and (ta=="F" or tb=="F")
+        var shift=op2=="<<" or op2==">>" or op2==">>>"
+        if shift {
+            if real or single {jfail("invalid floating shift")}
+            ce(e[2]) ce(e[3])
+            if tb=="J" {co(136)}
+            wide=ta=="J"
+        } elif real {cval(e[2],"D") cval(e[3],"D")} elif single {cval(e[2],"F") cval(e[3],"F")}
+        elif wide {cval(e[2],"J") cval(e[3],"J")}
+        else {ce(e[2]) ce(e[3])}
+        var rel={"==":159,"!=":160,"<":161,">=":162,">":163,"<=":164}
+        if rel[op2]!=null {
+            if jtypeRef(ta) and jtypeRef(tb) and (op2=="==" or op2=="!=") {cboolBranch(op2=="=="?165:166)}
+            else {
+                if not (ta=="Z" and tb=="Z" and (op2=="==" or op2=="!=")) {cnum(ta) cnum(tb)}
+                if real {co(op2=="<" or op2=="<="?152:151) cboolBranch(rel[op2]-6)} elif single {co(op2=="<" or op2=="<="?150:149) cboolBranch(rel[op2]-6)} elif wide {co(148) cboolBranch(rel[op2]-6)} else {cboolBranch(rel[op2])}
+            }
+            return "Z"
+        }
+        var ops={"+":96,"-":100,"*":104,"/":108,"%":112,"<<":120,">>":122,">>>":124,"&":126,"|":128,"^":130}
+        if ops[op2]==null {jfail("unsupported operator "+op2)}
+        if ta=="Z" and tb=="Z" and ["&","|","^"].contains(op2) {co(ops[op2]) return "Z"}
+        cnum(ta) cnum(tb)
+        if (real or single) and not ["+","-","*","/","%"].contains(op2) {jfail("invalid double operator")}
+        co(ops[op2]+(real?3:single?2:wide?1:0)) return real?"D":single?"F":wide?"J":"I"
+    }
+    jfail("unsupported expression "+tag)
+}
+func cassign(lhs,op,rhs) {
+    if op!="=" {
+        if lhs[0]!="var" or CL[lhs[1]]==null {jfail("compound assignment requires local variable")}
+        rhs=["bin",op.substring(0,1),lhs,rhs]
+    }
+    if lhs[0]=="var" and CL[lhs[1]]!=null {
+        var v=CL[lhs[1]] cval(rhs,v[0]) cstore(v[0],v[1]) return null
+    }
+    if lhs[0]=="index" {
+        var at=ce(lhs[1]) if not at.starts_with("[") {jfail("expected array")}
+        var it3=ce(lhs[2]) if it3=="J" or it3=="D" or it3=="F" {jfail("long array index")} cnum(it3) var ty=at.substring(1,len(at)) cval(rhs,ty)
+        co(jtypeRef(ty)?83:ty=="J"?80:ty=="D"?82:ty=="F"?81:ty=="Z" or ty=="B"?84:ty=="C"?85:ty=="S"?86:79) return null
+    }
+    var owner=CC["name"] var nm=null var static0=null var recv=null var recvT=ctypeSelf()
+    if lhs[0]=="var" {nm=lhs[1]}
+    elif lhs[0]=="member" {nm=lhs[2] recv=lhs[1] var info=cowner(recv) owner=info[0] static0=info[1] recvT=info[2]}
+    else {jfail("invalid assignment target")}
+    var f=cfield(owner,nm) var stat=cstatic(f)
+    if (f["flags"]&16)!=0 {jfail("assignment to final field")}
+    if static0!=null and static0!=stat {jfail("field static/instance mismatch")}
+    if not stat {if recv==null {cthis()} else {ce(recv)}}
+    cval(rhs,cgenericField(f,recvT)) cop(stat?179:181,cref(9,f["owner"],nm,jerase(f["type"])))
+}
+func creturn() {
+    var t=CM["ret"]
+    if len(CFIN)>0 {
+        var ctx=CFIN[len(CFIN)-1]
+        if t!="V" {cstore(t,ctx[1])}
+        cconst("I",2) cstore("I",ctx[0]) ctx[3].push(cjump(167)) return null
+    }
+    co(t=="V"?177:jtypeRef(t)?176:t=="J"?173:t=="D"?175:t=="F"?174:172)
+}
+func cloopTransfer(tag,li) {
+    var i=len(CFIN)-1
+    while i>=0 {
+        var ctx=CFIN[i]
+        if li<ctx[5] {
+            var action=3+len(ctx[4]) ctx[4].push([tag,li])
+            cconst("I",action) cstore("I",ctx[0]) ctx[3].push(cjump(167)) return null
+        }
+        i=i-1
+    }
+    LOOPS[li][tag=="break"?0:1].push(cjump(167))
+}
+func ctry(s) {
+    var start=len(CB) cstmt(s[1]) var end=len(CB) var exits=[cjump(167)]
+    for handler in s[2] {
+        var old3=cscope() var ht=handler[0] ccheck("Ljava/lang/Throwable;",ht)
+        if end>start {CH.push([start,end,len(CB),cclass(jclassOf(ht))])}
+        var loc=clocal(handler[1],ht) cstore(ht,loc[1]) cstmt(handler[2]) CL=old3
+        exits.push(cjump(167))
+    }
+    for x in exits {cpatch(x,len(CB))}
+}
+func cfinally(s) {
+    var saved=cscope()
+    var id="#finally"+str(CN) var kind=clocal(id+"kind","I")[1]
+    var ex=clocal(id+"ex","Ljava/lang/Throwable;")[1] var ret=-1 var rt=CM["ret"]
+    cconst("I",0) cstore("I",kind) cconst("null",null) cstore("Ljava/lang/Throwable;",ex)
+    if rt!="V" {ret=clocal(id+"ret",rt)[1] cconst(jtypeRef(rt)?"null":rt,jtypeRef(rt)?null:0) cstore(rt,ret)}
+    var ctx=[kind,ret,ex,[],[],len(LOOPS)]
+    CFIN.push(ctx)
+    var start=len(CB) ctry(s) var end=len(CB)
+    ctx[3].push(cjump(167))
+    if end>start {CH.push([start,end,len(CB),0]) cstore("Ljava/lang/Throwable;",ex) cconst("I",1) cstore("I",kind) ctx[3].push(cjump(167))}
+    CFIN.pop()
+    for jump in ctx[3] {cpatch(jump,len(CB))}
+    cstmt(s[3])
+    // Only normal completion of the cleanup resumes the original action.
+    cload("I",kind) var normal=cjump(153)
+    cload("I",kind) cconst("I",1) var notThrow=cjump(160) cload("Ljava/lang/Throwable;",ex) co(191) cpatch(notThrow,len(CB))
+    cload("I",kind) cconst("I",2) var notReturn=cjump(160)
+    if rt!="V" {cload(rt,ret)} creturn() cpatch(notReturn,len(CB))
+    var i=0
+    for action in ctx[4] {
+        cload("I",kind) cconst("I",i+3) var skip=cjump(160) cloopTransfer(action[0],action[1]) cpatch(skip,len(CB)) i=i+1
+    }
+    // Pending action values are private to the generated code.
+    co(1) co(191)
+    cpatch(normal,len(CB)) CL=saved
+}
+func cstmt(s) {
+    var tag=s[0]
+    if tag=="block" {
+        var old=cscope() for x in s[1] {cstmt(x)} CL=old
+    } elif tag=="var" {
+        if s[3]==null {jfail("local initializer required: "+s[2])}
+        var t=s[1] if t=="#infer" {t=ctypename(s[3]) if t=="null" or t=="V" {jfail("cannot infer local type")}}
+        cval(s[3],t) var v=clocal(s[2],t) cstore(v[0],v[1])
+    } elif tag=="set" {cassign(s[1],s[2],s[3])}
+    elif tag=="expr" {var t=ce(s[1]) if t!="V" {co(t=="J" or t=="D"?88:87)}}
+    elif tag=="return" {
+        if s[1]==null {ccheck("V",CM["ret"]) creturn()}
+        else {if CM["ret"]=="V" {jfail("void method returns value")} cval(s[1],CM["lambdaRet"]==null?CM["ret"]:CM["lambdaRet"]) creturn()}
+    } elif tag=="if" {
+        cval(s[1],"Z") var a=cjump(153) cstmt(s[2])
+        if s[3]!=null {var b=cjump(167) cpatch(a,len(CB)) cstmt(s[3]) cpatch(b,len(CB))}
+        else {cpatch(a,len(CB))}
+    } elif tag=="foreach" {
+        var old4=cscope() var ty=ctypename(s[3]) var id="#foreach"+str(CN) var body=null
+        if ty.starts_with("[") {
+            var ai=id+"index" var local=["var",ty,id,s[3]]
+            cstmt(local)
+            var idx=["var",ai] var arr=["var",id]
+            body=["for",["var","I",ai,["lit","I",0]],["bin","<",idx,["member",arr,"length"]],["set",idx,"+=",["lit","I",1]],["block",[["var",s[1],s[2],["index",arr,idx]],s[4]]]]
+        } else {
+            ccheck("Ljava/lang/Iterable;",ty)
+            var iter=["var",id]
+            cstmt(["var","Ljava/util/Iterator;",id,["call",["member",s[3],"iterator"],[]]])
+            body=["while",["call",["member",iter,"hasNext"],[]],["block",[["var",s[1],s[2],["call",["member",iter,"next"],[]]],s[4]]]]
+        }
+        cstmt(body) CL=old4
+    } elif tag=="switch" {
+        var old5=cscope() var type0=ce(s[1]) if not ["I","C","B","S"].contains(type0) {jfail("switch selector must be int-compatible")}
+        var slot=clocal("#switch"+str(CN),type0) cstore(type0,slot[1])
+        var jumps=[] var keys={} var defaultIndex=-1 var gindex=0
+        for group in s[2] {
+            if group[0]==null {if defaultIndex>=0 {jfail("duplicate default")} defaultIndex=gindex jumps.push(null)}
+            else {
+                var e=group[0] var k=null
+                if e[0]=="lit" and (e[1]=="I" or e[1]=="C") {k=e[2]}
+                elif e[0]=="un" and e[1]=="-" and e[2][0]=="lit" and e[2][1]=="I" {k=0-e[2][2]}
+                else {jfail("switch case must be integer constant literal")}
+                if keys[str(k)]!=null {jfail("duplicate switch case")} keys[str(k)]=1
+                cload(type0,slot[1]) cconst("I",k) jumps.push(cjump(159))
+            }
+            gindex=gindex+1
+        }
+        var miss=cjump(167) var loopSwitch=[[],null] LOOPS.push(loopSwitch)
+        var gi=0
+        for group2 in s[2] {
+            if jumps[gi]!=null {cpatch(jumps[gi],len(CB))} else {cpatch(miss,len(CB))}
+            for statement in group2[1] {cstmt(statement)}
+            gi=gi+1
+        }
+        if defaultIndex<0 {cpatch(miss,len(CB))}
+        for dest in loopSwitch[0] {cpatch(dest,len(CB))}
+        LOOPS.pop() CL=old5
+    } elif tag=="do" {
+        var start0=len(CB) var loop0=[[],[]] LOOPS.push(loop0) cstmt(s[1])
+        for i0 in loop0[1] {cpatch(i0,len(CB))}
+        cval(s[2],"Z") var back=cjump(154) cpatch(back,start0)
+        for end0 in loop0[0] {cpatch(end0,len(CB))} LOOPS.pop()
+    } elif tag=="while" or tag=="for" {
+        var old2=cscope() var cond=s[1] var body=s[2] var step=null
+        if tag=="for" {if s[1]!=null {cstmt(s[1])} cond=s[2] body=s[4] step=s[3]}
+        var start=len(CB) cval(cond,"Z") var esc=cjump(153)
+        var loop=[[],[]] LOOPS.push(loop) cstmt(body)
+        for i in loop[1] {cpatch(i,len(CB))}
+        if step!=null {cstmt(step)}
+        cgo(start) cpatch(esc,len(CB))
+        for i2 in loop[0] {cpatch(i2,len(CB))}
+        LOOPS.pop() CL=old2
+    } elif tag=="break" or tag=="continue" {
+        if len(LOOPS)==0 {jfail("loop control outside loop")}
+        var li=len(LOOPS)-1
+        if tag=="continue" {while li>=0 and LOOPS[li][1]==null {li=li-1} if li<0 {jfail("continue outside loop")}}
+        cloopTransfer(tag,li)
+    } elif tag=="throw" {var tt=ce(s[1]) ccheck("Ljava/lang/Throwable;",tt) co(191)}
+    elif tag=="monitorExit" {ce(s[1]) co(195)}
+    elif tag=="synchronized" {
+        var old=cscope() var lockTy=ctypename(s[1]) if not jtypeRef(lockTy) {jfail("synchronized requires reference")}
+        var id="#monitor"+str(CN) cstmt(["var",lockTy,id,s[1]]) ce(["var",id]) co(194)
+        cfinally(["try",s[2],[],["monitorExit",["var",id]]]) CL=old
+    }
+    elif tag=="try" {if s[3]==null {ctry(s)} else {cfinally(s)}
+    } else {jfail("unsupported statement "+tag)}
+}
+func cret(s) {
+    if s[0]=="return" or s[0]=="throw" {return True}
+    if s[0]=="try" {if s[3]!=null and cret(s[3]) {return True} if not cret(s[1]) {return False} for h in s[2] {if not cret(h[2]) {return False}} return True}
+    if s[0]=="block" {for x in s[1] {if cret(x) {return True}}}
+    if s[0]=="if" and s[3]!=null {return cret(s[2]) and cret(s[3])}
+    return False
+}
+func cemitMethod(m) {
+    CM=m CB=[] CL={} CN=0 LOOPS=[] CH=[] CFIN=[]
+    var ma=cannAttrs(m["annotations"],m["annotationDefault"])
+    if m["body"]==null {var abstract0=[] jshort(abstract0,m["flags"]) jshort(abstract0,cutf(m["name"])) jshort(abstract0,cutf(cmethodDesc(m))) var gs=cmethodSig(m) jshort(abstract0,ma[0]+(gs==cmethodDesc(m)?0:1)) if gs!=cmethodDesc(m) {csignature(abstract0,gs)} jappend(abstract0,ma[1]) return abstract0}
+    var body=m["body"]
+    if not cstatic(m) {CN=1}
+    for v in m["params"] {clocal(v[1],v[0])}
+    if m["name"]=="<init>" {
+        if cstatic(m) {jfail("static constructor")}
+        var ss=body[1] var superargs=[]
+        if len(ss)>0 and ss[0][0]=="expr" and ss[0][1][0]=="call" and ss[0][1][1][0]=="var" and ss[0][1][1][1]=="super" {superargs=ss[0][1][2] body=["block",ss.slice(1,len(ss))]}
+        var sm=cfind(CC["parent"],"<init>",superargs) var types=jdescParts(sm[0])[0]
+        cthis() var idx=0 for e in superargs {cval(e,types[idx]) idx=idx+1}
+        cop(183,cref(10,CC["parent"],"<init>",sm[0]))
+        for f in CC["fields"] {
+            if not cstatic(f) and f["init"]!=null {
+                cthis() cval(f["init"],f["type"]) cop(181,cref(9,CC["name"],f["name"],jerase(f["type"])))
+            }
+        }
+    }
+    cstmt(body)
+    if m["ret"]=="V" {co(177)}
+    else {if not cret(body) {jfail("missing return in "+m["name"])} co(1) co(191)}
+    if len(CB)>65535 {jfail("method too large")}
+    var a=[] jshort(a,m["flags"]) jshort(a,cutf(m["name"])) jshort(a,cutf(cmethodDesc(m))) var gs2=cmethodSig(m) jshort(a,ma[0]+(gs2==cmethodDesc(m)?1:2))
+    jshort(a,cutf("Code")) jint(a,len(CB)+12+8*len(CH)) jshort(a,256) jshort(a,CN) jint(a,len(CB)) jappend(a,CB) jshort(a,len(CH)) for h in CH {for v2 in h {jshort(a,v2)}} jshort(a,0)
+    if gs2!=cmethodDesc(m) {csignature(a,gs2)} jappend(a,ma[1])
+    return a
+}
+func cemitClass(cls) {
+    CC=cls CP=[] CPM={}
+    var self=cclass(cls["name"]) var base=cclass(cls["parent"]) var ifaces=[] for i in cls["interfaces"] {jshort(ifaces,cclass(i))}
+    var fields=[] var statics=[]
+    for f in cls["fields"] {
+        if (f["flags"]&16)!=0 {jfail("final fields are unsupported")}
+        jshort(fields,f["flags"]) jshort(fields,cutf(f["name"])) jshort(fields,cutf(jerase(f["type"]))) var fa=cannAttrs(f["annotations"],null) jshort(fields,fa[0]+(f["type"]==jerase(f["type"])?0:1)) if f["type"]!=jerase(f["type"]) {csignature(fields,f["type"])} jappend(fields,fa[1])
+        if cstatic(f) and f["init"]!=null {statics.push(["set",["var",f["name"]],"=",f["init"]])}
+    }
+    var methods=[] var count=0
+    for m in cls["methods"] {jappend(methods,cemitMethod(m)) count=count+1}
+    if len(statics)>0 {jappend(methods,cemitMethod({"name":"<clinit>","ret":"V","params":[],"flags":8,"body":["block",statics]})) count=count+1}
+    var attrs=[] var vars=cclassVars(cls) var ca=cannAttrs(cls["annotations"],null)
+    if len(vars)>0 {var sig0=jsigPrefix(vars)+"L"+cls["parent"]+";" for iface0 in cls["interfaces"] {sig0=sig0+"L"+iface0+";"} jshort(attrs,ca[0]+1) csignature(attrs,sig0)} else {jshort(attrs,ca[0])} jappend(attrs,ca[1])
+    var a=[] jint(a,0xcafebabe) jshort(a,0) jshort(a,49) jshort(a,len(CP)+1)
+    for b in CP {if b!=null {jappend(a,b)}}
+    jshort(a,cls["flags"]|((cls["flags"]&512)!=0?0:32)) jshort(a,self) jshort(a,base) jshort(a,len(cls["interfaces"])) jappend(a,ifaces)
+    jshort(a,len(cls["fields"])) jappend(a,fields) jshort(a,count) jappend(a,methods) jappend(a,attrs)
+    return a
+}
+func cvalidateClass(c) {
+    var owner=c["name"] var parent=c["parent"] var visited={}
+    while parent!=null and parent!="java/lang/Object" {
+        if parent==owner or visited[parent]!=null {jfail("cyclic inheritance: "+owner)} visited[parent]=1
+        var base=clook(parent)
+        if base==null {
+            if jbuiltinParent(parent)==null {jfail("missing superclass: "+parent)}
+            if jinterface(parent) {jfail("cannot extend interface as class")}
+            parent=jbuiltinParent(parent)
+        } else {
+            if (base["flags"]&512)!=0 {jfail("cannot extend interface as class")}
+            if (base["flags"]&16)!=0 {jfail("cannot extend final class")}
+            parent=base["parent"]
+        }
+    }
+    for name in c["interfaces"] {
+        var iface=clook(name)
+        if not jinterface(name) and (iface==null or (iface["flags"]&512)==0) {jfail("not an interface: "+name)}
+        if csubclass(name,owner) {jfail("cyclic interface inheritance")}
+    }
+    if (c["flags"]&1536)==0 {
+        var abstractMethods={} var implemented={}
+        for name2 in cancestry(owner) {
+            var base2=clook(name2)
+            if base2==null {continue}
+            for m in base2["methods"] {
+                var key=m["name"]+cmethodDesc(m)
+                if (m["flags"]&1024)!=0 {if implemented[key]==null {abstractMethods[key]=1}}
+                elif (m["flags"]&10)==0 and abstractMethods[key]==null {implemented[key]=1}
+            }
+        }
+        if len(abstractMethods)>0 {jfail("unimplemented abstract methods in "+owner+": "+str(abstractMethods.keys()))}
+    }
+}
+func compileJavaBytes(files,classpath) {
+    JC={} JCP=classpath CExtra=[] CLambdaSeq=0 cinitBuiltins() var sources=[]
+    for p in files {
+        var s=file.read_all(p) if s==null {jfail("cannot read "+p)}
+        for c in jparse(s,p) {
+            if JC[c["name"]]!=null {jfail("duplicate class "+c["name"])}
+            var constructor=False var seen={}
+            var fieldnames={}
+            for f in c["fields"] {
+                if fieldnames[f["name"]]!=null {jfail("duplicate field "+f["name"])}
+                fieldnames[f["name"]]=1 f["owner"]=c["name"]
+            }
+            for m in c["methods"] {
+                var sig=m["name"]+cmethodDesc(m).split(")")[0]
+                if seen[sig]!=null {jfail("duplicate method "+m["name"])} seen[sig]=1
+                if m["name"]=="<init>" {constructor=True}
+            }
+            if not constructor and (c["flags"]&512)==0 {c["methods"].push({"name":"<init>","ret":"V","params":[],"flags":c["flags"]&1,"body":["block",[]]})}
+            JC[c["name"]]=c sources.push(c["name"])
+        }
+    }
+    if len(JC)==0 {jfail("no classes")}
+    var outputs={}
+    for cn in sources {cvalidateClass(JC[cn])}
+    for n in sources {outputs[n]=cemitClass(JC[n])}
+    var extra=0 while extra<len(CExtra) {var en=CExtra[extra] outputs[en]=cemitClass(JC[en]) extra=extra+1}
+    return outputs
+}
+func compileJava(files,out,classpath) {
+    var outputs=compileJavaBytes(files,classpath)
+    for n2 in outputs.keys() {jwrite(path.join(out,n2+".class"),outputs[n2])}
+}

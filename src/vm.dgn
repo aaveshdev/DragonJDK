@@ -1,0 +1,775 @@
+import "math"
+import "net"
+var VV={} var VPATH=[] var VJARS=[] var VIntern={}
+func vfwide(n) {return {"wide":"F","value":jf32From(jf32Bits(n))}}
+func vfloat(v) {if typeof(v)!="map" or v["wide"]!="F" {jfail("expected float")} return v["value"]}
+func vfformat(v) {
+    if v==0 or v!=v or v==math.INF or v==0-math.INF {return vdformat(v)}
+    var x=v<0?0-v:v var raw=str(x) var parts=raw.split("e") var whole=parts[0] var exp=0
+    if len(parts)==2 {exp=parse_int(parts[1])}
+    var point=whole.index_of(".") if point<0 {point=len(whole)}
+    var digits=whole.replace(".","") var at=point+exp
+    while len(digits)>1 and digits[0]=="0" {digits=digits.substring(1,len(digits)) at=at-1}
+    var n=1
+    while n<=9 and n<=len(digits) {
+        var d=parse_int(digits.substring(0,n))
+        if n<len(digits) and digits[n]>="5" {d=d+1}
+        var candidate=str(d)+"e"+str(at-n)
+        var f=parse_float(candidate)
+        if f!=null and jf32Bits(f)==jf32Bits(x) {return (v<0?"-":"")+vdformat(f)}
+        n=n+1
+    }
+    return vdformat(v)
+}
+func vwide(n) {return {"wide":"J","value":n}}
+func vdwide(n) {return {"wide":"D","value":net.f64_from(net.f64_bytes(n))}}
+func viswide(v) {return typeof(v)=="map" and (v["wide"]=="J" or v["wide"]=="D")}
+func vdouble(v) {if not viswide(v) or v["wide"]!="D" {jfail("expected double")} return v["value"]}
+func vdformat(v) {
+    if v!=v {return "NaN"}
+    if v==math.INF {return "Infinity"}
+    if v==0-math.INF {return "-Infinity"}
+    if v==0 {return (net.f64_bytes(v)[0]&128)!=0?"-0.0":"0.0"}
+    var raw=str(v) var sign=""
+    if raw.starts_with("-") {sign="-" raw=raw.substring(1,len(raw))}
+    var parts=raw.split("e") var content=parts[0] var exp=0
+    if len(parts)==2 {exp=parse_int(parts[1])}
+    var point=content.index_of(".")
+    if point<0 {point=len(content)}
+    var digits=content.replace(".","") var at=point+exp
+    while len(digits)>1 and digits[0]=="0" {digits=digits.substring(1,len(digits)) at=at-1}
+    while len(digits)>1 and digits[len(digits)-1]=="0" {digits=digits.substring(0,len(digits)-1)}
+    if at>7 or at<=-3 {
+        var tail=digits.substring(1,len(digits))
+        return sign+digits[0]+"."+(tail==""?"0":tail)+"E"+str(at-1)
+    }
+    if at<=0 {return sign+"0."+("0"*(0-at))+digits}
+    if at>=len(digits) {return sign+digits+("0"*(at-len(digits)))+".0"}
+    return sign+digits.substring(0,at)+"."+digits.substring(at,len(digits))
+}
+func vlong(v) {if not viswide(v) or v["wide"]!="J" {jfail("expected long")} return v["value"]}
+func vname(n) {
+    if n=="" or n.starts_with("/") or n.contains(".") or n.contains("\\") or n.contains(":") {jfail("invalid class name "+n)}
+    for k in n.split("/") {if k=="" {jfail("invalid class name")}}
+}
+func vload(n) {
+    vname(n)
+    if VV[n]!=null {return VV[n]}
+    var data=null
+    for p in VPATH {
+        if typeof(p)=="map" {if p[n+".class"]!=null {data=p[n+".class"] break}}
+        else {var f=path.join(p,n+".class") if file.exists(f) {data=jread(f) break}}
+    }
+    if data==null {for z in VJARS {if z[n+".class"]!=null {data=z[n+".class"] break}}}
+    if data==null {jfail("ClassNotFoundException: "+n)}
+    var c=readClass(data) qclass(c)
+    if c["name"]!=n {jfail("class name mismatch")}
+    
+    VV[n]=c
+    for field in c["fields"].keys() {
+        var f2=c["fields"][field]
+        if (f2["flags"]&8)!=0 {
+            var v=jdefault(f2["desc"])
+            if f2["attrs"]["ConstantValue"]!=null {v=vconstant(c["cp"],ru([f2["attrs"]["ConstantValue"],0],2))}
+            c["static"][field]=v
+        }
+    }
+    return c
+}
+func vintern(s) {if VIntern[s]==null {VIntern[s]=s} return VIntern[s]}
+func vconstant(cp,i) {
+    var t=rcp(cp,i,0)
+    if t[0]==3 {return t[1]}
+    if t[0]==4 {return {"wide":"F","value":jf32From(t[1])}}
+    if t[0]==5 {return vwide((t[1]<<32)|t[2])}
+    if t[0]==6 {var b=[] jint(b,t[1]) jint(b,t[2]) return vdwide(net.f64_from(b))}
+    if t[0]==8 {return vintern(rutf(cp,t[1]))}
+    if t[0]==7 {return vclassObject(rutf(cp,t[1]))}
+    jfail("unsupported ldc constant tag "+str(t[0]))
+}
+func vinitialize(c) {
+    var token=vcontext()["token"]
+    while c["state"]==1 and c["initOwner"]!=token {sleep(0.001)}
+    if c["state"]==3 {jfail("class initialization failed: "+c["name"])}
+    if c["state"]!=0 {return null}
+    c["state"]=1 c["initOwner"]=token
+    try {
+    var parent=c["parent"] if parent!=null and parent!="java/lang/Object" and jbuiltinParent(parent)==null {vinitialize(vload(parent))}
+    if c["methods"]["<clinit>()V"]!=null {vexec(c,c["methods"]["<clinit>()V"],[])}
+    c["state"]=2 c["initOwner"]=null
+    } catch(initError) {c["state"]=3 c["initOwner"]=null raise initError}
+}
+func vancestors(n) {
+    var todo=[n] var seen={} var result=[]
+    while len(todo)>0 {
+        var name=todo.pop() if name==null or seen[name]!=null {continue}
+        seen[name]=1 result.push(name)
+        if name=="java/lang/Object" {continue}
+        if name.starts_with("[") {todo.push("java/lang/Object") continue}
+        var bp=jbuiltinParent(name)
+        if bp!=null {for it0 in jbuiltinInterfaces(name) {todo.push(it0)} todo.push(bp) continue}
+        var c=vload(name)
+        for it in c["interfaces"] {todo.push(it)}
+        if c["parent"]!=null {todo.push(c["parent"])}
+    }
+    return result
+}
+func vclassOf(obj) {
+    if typeof(obj)=="string" {return "java/lang/String"}
+    if typeof(obj)=="map" {return obj["class"]}
+    if typeof(obj)=="list" {return "java/lang/Object"}
+    return null
+}
+func vsubclass(n,parent) {
+    if n==null {return False}
+    if n==parent {return True}
+    if n.starts_with("[") {
+        if parent=="java/lang/Object" or parent=="java/lang/Cloneable" or parent=="java/io/Serializable" {return True}
+        if not parent.starts_with("[") {return False}
+        var a=n.substring(1,len(n)) var b=parent.substring(1,len(parent))
+        return jtypeRef(a) and jtypeRef(b) and vsubclass(jclassOf(a),jclassOf(b))
+    }
+    if parent.starts_with("[") {return False}
+    return vancestors(n).contains(parent)
+}
+func vmultiArray(desc,dims,depth) {
+    var n=dims[depth] var ty=desc.substring(1,len(desc))
+    var data=[]
+    if depth+1<len(dims) {var i=0 while i<n {data.push(vmultiArray(ty,dims,depth+1)) i=i+1}}
+    else {data=fill_list(n,jdefault(ty))}
+    return vnewArray(desc,data)
+}
+func vnewArray(t,data) {return {"class":t,"array":True,"data":data}}
+func varrayData(a) {
+    vnull(a)
+    if typeof(a)=="list" {return a}
+    if typeof(a)=="map" and a["array"]==True {return a["data"]}
+    jfail("expected array")
+}
+func vnew(n) {
+    if n=="java/lang/Object" or n=="java/lang/StringBuilder" or n=="java/lang/Thread" or jexception(n) {return {"class":n,"fields":{},"text":"","message":null}}
+    if ["java/util/ArrayList","java/util/HashMap","java/util/LinkedHashMap"].contains(n) {return {"class":n,"fields":{},"data":[],"mod":0}}
+    var c=vload(n) vinitialize(c)
+    if (c["flags"]&1536)!=0 {jfail("cannot instantiate abstract class "+n)}
+    var fields={}
+    for owner in vancestors(n) {
+        if owner=="java/lang/Object" or jbuiltinParent(owner)!=null {continue}
+        var base=vload(owner)
+        for k in base["fields"].keys() {var f=base["fields"][k] if (f["flags"]&8)==0 {fields[owner+"."+k]=jdefault(f["desc"])}}
+    }
+    return {"class":n,"fields":fields}
+}
+func vraise(obj) {vcontext()["thrown"]=obj raise "DragonJDK: Java exception"}
+func vthrow(n,message) {vraise({"class":"java/lang/"+n,"fields":{},"message":message,"javaException":True})}
+func vnull(v) {if v==null {vthrow("NullPointerException",null)} return v}
+func vfield(owner,name,desc) {
+    for n in vancestors(owner) {
+        if n=="java/lang/Object" or jbuiltinParent(n)!=null {continue}
+        var c=vload(n) var f=c["fields"][name]
+        if f!=null and f["desc"]==desc {return c}
+    }
+    jfail("NoSuchFieldError: "+owner+"."+name)
+}
+func vpop(s) {if len(s)==0 {jfail("operand stack underflow")} return s.pop()}
+func vlocal(l,n) {if n<0 or n>=len(l) {jfail("invalid local index")} return l[n]}
+func vset(l,n,v) {if n<0 or n>=len(l) {jfail("invalid local index")} l[n]=v}
+func varray(a,i) {
+    var data=varrayData(a)
+    if i<0 or i>=len(data) {vthrow("ArrayIndexOutOfBoundsException",str(i))}
+    return data[i]
+}
+func vtext(v,t) {
+    if v==null {return "null"}
+    if t=="J" {return str(vlong(v))}
+    if t=="D" {return vdformat(vdouble(v))}
+    if t=="F" {return vfformat(vfloat(v))}
+    if t=="Z" {return v!=0?"true":"false"}
+    if t=="C" {if v==0 or (v>=55296 and v<=57343) {jfail("unsupported character output")} return chr(v)}
+    if typeof(v)=="string" or typeof(v)=="int" {return str(v)}
+    return vinvoke("java/lang/Object","toString","()Ljava/lang/String;",v,[],182)
+}
+func vutf16(s) {
+    if typeof(s)!="string" {jfail("expected String")}
+    var a=[]
+    for x in s {
+        var n=ord(x)
+        if n>65535 {var k=n-65536 a.push(55296+(k>>10)) a.push(56320+(k&1023))}
+        else {a.push(n)}
+    }
+    return a
+}
+func vsubstring(s,a,b) {
+    var units=vutf16(s)
+    if a<0 or b<a or b>len(units) {vthrow("StringIndexOutOfBoundsException",null)}
+    var out="" var i=a
+    while i<b {
+        var u=units[i] i=i+1
+        if u>=55296 and u<=56319 {
+            if i>=b or units[i]<56320 or units[i]>57343 {jfail("substring splits surrogate pair")}
+            u=65536+((u-55296)<<10)+(units[i]-56320) i=i+1
+        } elif u>=56320 and u<=57343 {jfail("substring splits surrogate pair")}
+        out=out+chr(u)
+    }
+    return out
+}
+func vparseInt(s) {
+    vnull(s)
+    if len(s)==0 {vthrow("NumberFormatException",null)}
+    var i=0 var sign=1
+    if s[0]=="+" or s[0]=="-" {if s[0]=="-" {sign=-1} i=1}
+    if i>=len(s) {vthrow("NumberFormatException",null)}
+    var n=0
+    while i<len(s) {
+        var c=s[i]
+        if c<"0" or c>"9" {vthrow("NumberFormatException",s)}
+        n=n*10+ord(c)-48
+        if n>2147483648 or sign==1 and n>2147483647 {vthrow("NumberFormatException",s)}
+        i=i+1
+    }
+    return n*sign
+}
+func vobjectEquals(a,b) {
+    if a==null {return b==null}
+    if typeof(a)=="string" {return typeof(b)=="string" and a==b}
+    return vinvoke("java/lang/Object","equals","(Ljava/lang/Object;)Z",a,[b],182)!=0
+}
+func vfindItem(items,key,pair) {
+    var i=0
+    while i<len(items) {if vobjectEquals(key,pair?items[i][0]:items[i]) {return i} i=i+1}
+    return -1
+}
+func vcollectionText(recv,pair) {
+    var text=pair?"{":"[" var sep=""
+    for x in recv["data"] {
+        if pair {text=text+sep+(same(x[0],recv)?"(this Map)":vtext(x[0],"Ljava/lang/Object;"))+"="+(same(x[1],recv)?"(this Map)":vtext(x[1],"Ljava/lang/Object;"))}
+        else {text=text+sep+(same(x,recv)?"(this Collection)":vtext(x,"Ljava/lang/Object;"))}
+        sep=", "
+    }
+    return text+(pair?"}":"]")
+}
+func vcollection(owner,n,d,recv,args) {
+    var list0=owner=="java/util/ArrayList"
+    var map0=owner=="java/util/HashMap" or owner=="java/util/LinkedHashMap"
+    if not list0 and not map0 {return [False,null]}
+    vnull(recv) var items=recv["data"]
+    if n=="<init>" and (d=="()V" or d=="(I)V") {if len(args)>0 and args[0]<0 {vthrow("IllegalArgumentException","negative capacity")} return [True,null]}
+    if n=="size" and d=="()I" {return [True,len(items)]}
+    if n=="isEmpty" and d=="()Z" {return [True,len(items)==0?1:0]}
+    if n=="clear" and d=="()V" {recv["data"]=[] recv["mod"]=recv["mod"]+1 return [True,null]}
+    if n=="toString" and d=="()Ljava/lang/String;" {return [True,vcollectionText(recv,map0)]}
+    if list0 {
+        if n=="add" and d=="(Ljava/lang/Object;)Z" {items.push(args[0]) recv["mod"]=recv["mod"]+1 return [True,1]}
+        if n=="add" and d=="(ILjava/lang/Object;)V" {var i=args[0] if i<0 or i>len(items) {vthrow("IndexOutOfBoundsException",str(i))} items.insert(i,args[1]) recv["mod"]=recv["mod"]+1 return [True,null]}
+        if n=="get" and d=="(I)Ljava/lang/Object;" {return [True,varray(items,args[0])]}
+        if n=="set" and d=="(ILjava/lang/Object;)Ljava/lang/Object;" {var old=varray(items,args[0]) items[args[0]]=args[1] return [True,old]}
+        if n=="remove" and d=="(I)Ljava/lang/Object;" {var old2=varray(items,args[0]) items.remove_at(args[0]) recv["mod"]=recv["mod"]+1 return [True,old2]}
+        if n=="contains" or n=="indexOf" or n=="remove" {
+            var pos=vfindItem(items,args[0],False)
+            if n=="contains" {return [True,pos>=0?1:0]}
+            if n=="indexOf" {return [True,pos]}
+            if pos>=0 {items.remove_at(pos) recv["mod"]=recv["mod"]+1} return [True,pos>=0?1:0]
+        }
+        if n=="iterator" and d=="()Ljava/util/Iterator;" {return [True,{"class":"dragonjdk/internal/ListIterator","list":recv,"at":0,"mod":recv["mod"]}]}
+    }
+    if map0 {
+        if n=="put" and d=="(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" {
+            var pos2=vfindItem(items,args[0],True)
+            if pos2<0 {items.push([args[0],args[1]]) recv["mod"]=recv["mod"]+1 return [True,null]}
+            var prev=items[pos2][1] items[pos2][1]=args[1] return [True,prev]
+        }
+        if ["get","remove","containsKey","getOrDefault"].contains(n) {
+            var pos3=vfindItem(items,args[0],True)
+            if n=="containsKey" {return [True,pos3>=0?1:0]}
+            if pos3<0 {return [True,n=="getOrDefault"?args[1]:null]}
+            var prev2=items[pos3][1] if n=="remove" {items.remove_at(pos3) recv["mod"]=recv["mod"]+1}
+            return [True,prev2]
+        }
+        if n=="containsValue" and d=="(Ljava/lang/Object;)Z" {for pair in items {if vobjectEquals(args[0],pair[1]) {return [True,1]}} return [True,0]}
+    }
+    return [False,null]
+}
+func vnative(owner,n,d,recv,args) {
+    if owner=="java/lang/System" and n=="load" and d=="(Ljava/lang/String;)V" {jniLoad(vnull(args[0])) return [True,null]}
+    var refl=vreflectAPI(owner,n,d,recv,args) if refl[0] {return refl}
+    var boxed=vwrapperAPI(owner,n,d,recv,args) if boxed[0] {return boxed}
+    var thr=jvThreadAPI(owner,n,d,recv,args) if thr[0] {return thr}
+    var coll=vcollection(owner,n,d,recv,args) if coll[0] {return coll}
+    if owner=="dragonjdk/internal/ListIterator" {
+        var list1=recv["list"] var at=recv["at"]
+        if n=="hasNext" and d=="()Z" {return [True,at!=len(list1["data"])?1:0]}
+        if n=="next" and d=="()Ljava/lang/Object;" {
+            if recv["mod"]!=list1["mod"] {vraise({"class":"java/util/ConcurrentModificationException","fields":{},"message":null})}
+            if at>=len(list1["data"]) {vraise({"class":"java/util/NoSuchElementException","fields":{},"message":null})}
+            recv["at"]=at+1 return [True,list1["data"][at]]
+        }
+    }
+    if owner=="java/util/Objects" {
+        if n=="equals" and d=="(Ljava/lang/Object;Ljava/lang/Object;)Z" {return [True,vobjectEquals(args[0],args[1])?1:0]}
+        if n=="requireNonNull" and d=="(Ljava/lang/Object;)Ljava/lang/Object;" {return [True,vnull(args[0])]}
+    }
+    if owner=="java/lang/Object" {
+        if n=="equals" and d=="(Ljava/lang/Object;)Z" {return [True,same(recv,args[0])?1:0]}
+        if n=="toString" and d=="()Ljava/lang/String;" {jfail("default identity toString unsupported")}
+    }
+
+    if jexception(owner) {
+        vnull(recv)
+        if n=="<init>" and (d=="()V" or d=="(Ljava/lang/String;)V") {recv["message"]=len(args)==0?null:args[0] recv["javaException"]=True return [True,null]}
+        if n=="getMessage" and d=="()Ljava/lang/String;" {return [True,recv["message"]]}
+        if n=="toString" and d=="()Ljava/lang/String;" {var name=recv["class"].replace("/",".") return [True,name+(recv["message"]==null?"":": "+recv["message"])]}
+    }
+    if owner=="java/lang/Object" and n=="<init>" and d=="()V" {vnull(recv) return [True,null]}
+    if owner=="java/io/PrintStream" and ["println","print"].contains(n) {
+        vnull(recv)
+        if len(args)==1 {show(vtext(args[0],jdescParts(d)[0][0]))}
+        elif len(args)!=0 {jfail("unsupported PrintStream signature")}
+        if n=="println" {showln()}
+        return [True,null]
+    }
+    if owner=="java/lang/StringBuilder" {
+        vnull(recv)
+        if n=="<init>" and d=="()V" {recv["text"]="" return [True,null]}
+        if n=="<init>" and d=="(Ljava/lang/String;)V" {recv["text"]=vnull(args[0]) return [True,null]}
+        if n=="append" and len(args)==1 {recv["text"]=recv["text"]+vtext(args[0],jdescParts(d)[0][0]) return [True,recv]}
+        if n=="toString" and d=="()Ljava/lang/String;" {return [True,recv["text"]]}
+    }
+    if owner=="java/lang/String" {
+        if n=="valueOf" and len(args)==1 {return [True,vtext(args[0],jdescParts(d)[0][0])]}
+        vnull(recv)
+        if n=="toString" and d=="()Ljava/lang/String;" {return [True,recv]}
+        if n=="compareTo" and d=="(Ljava/lang/String;)I" {
+            var a=vutf16(recv) var b=vutf16(vnull(args[0])) var i=0
+            while i<len(a) and i<len(b) {if a[i]!=b[i] {return [True,a[i]-b[i]]} i=i+1}
+            return [True,len(a)-len(b)]
+        }
+        if n=="trim" and d=="()Ljava/lang/String;" {var l=0 var r=len(recv) while l<r and ord(recv[l])<=32 {l=l+1} while r>l and ord(recv[r-1])<=32 {r=r-1} return [True,recv.substring(l,r)]}
+        if n=="contains" and d=="(Ljava/lang/CharSequence;)Z" {return [True,recv.contains(vnull(args[0]))?1:0]}
+        if n=="replace" and d=="(CC)Ljava/lang/String;" {return [True,recv.replace(chr(args[0]),chr(args[1]))]}
+        if n=="isEmpty" and d=="()Z" {return [True,len(recv)==0?1:0]}
+        if n=="startsWith" and d=="(Ljava/lang/String;)Z" {return [True,recv.starts_with(vnull(args[0]))?1:0]}
+        if n=="endsWith" and d=="(Ljava/lang/String;)Z" {return [True,recv.ends_with(vnull(args[0]))?1:0]}
+        if n=="indexOf" and d=="(Ljava/lang/String;)I" {
+            var pos=recv.index_of(vnull(args[0]))
+            if pos<0 {return [True,-1]}
+            return [True,len(vutf16(recv.substring(0,pos)))]
+        }
+        if n=="length" and d=="()I" {return [True,len(vutf16(recv))]}
+        if n=="charAt" and d=="(I)C" {return [True,varray(vutf16(recv),args[0])]}
+        if n=="equals" and d=="(Ljava/lang/Object;)Z" {return [True,typeof(args[0])=="string" and recv==args[0]?1:0]}
+        if n=="concat" and d=="(Ljava/lang/String;)Ljava/lang/String;" {return [True,recv+vnull(args[0])]}
+        if n=="substring" and len(args)>0 and len(args)<3 {
+            var end=len(vutf16(recv)) if len(args)==2 {end=args[1]}
+            return [True,vsubstring(recv,args[0],end)]
+        }
+    }
+    if owner=="java/util/Arrays" {
+        if n=="sort" and d=="([I)V" {varrayData(args[0]).sort() return [True,null]}
+        if n=="fill" and d=="([II)V" {var ar=varrayData(args[0]) var i=0 while i<len(ar) {ar[i]=args[1] i=i+1} return [True,null]}
+        if n=="toString" and d=="([I)Ljava/lang/String;" {
+            if args[0]==null {return [True,"null"]}
+            var text="[" var sep=""
+            for v in varrayData(args[0]) {text=text+sep+str(v) sep=", "}
+            return [True,text+"]"]
+        }
+    }
+    if owner=="java/lang/Float" {
+        if n=="toString" and d=="(F)Ljava/lang/String;" {return [True,vfformat(vfloat(args[0]))]}
+        if n=="intBitsToFloat" and d=="(I)F" {return [True,{"wide":"F","value":jf32From(args[0]&4294967295)}]}
+        if n=="floatToIntBits" and d=="(F)I" {var v=vfloat(args[0]) return [True,v!=v?2143289344:ji32(jf32Bits(v))]}
+        if n=="isNaN" and d=="(F)Z" {var v2=vfloat(args[0]) return [True,v2!=v2?1:0]}
+    }
+    if owner=="java/lang/Double" and n=="toString" and d=="(D)Ljava/lang/String;" {return [True,vdformat(vdouble(args[0]))]}
+    if owner=="java/lang/Long" {
+        if n=="parseLong" and d=="(Ljava/lang/String;)J" {
+            var value0=vnull(args[0])
+            var i0=0 if len(value0)>0 and (value0[0]=="+" or value0[0]=="-") {i0=1}
+            if i0==len(value0) {vthrow("NumberFormatException",null)}
+            while i0<len(value0) {if value0[i0]<"0" or value0[i0]>"9" {vthrow("NumberFormatException",null)} i0=i0+1}
+            var parsed=parse_int(value0) if parsed==null {vthrow("NumberFormatException",null)}
+            return [True,vwide(parsed)]
+        }
+        if n=="toString" and d=="(J)Ljava/lang/String;" {return [True,str(vlong(args[0]))]}
+    }
+    if owner=="java/lang/Integer" {
+        if n=="parseInt" and d=="(Ljava/lang/String;)I" {return [True,vparseInt(args[0])]}
+        if n=="toString" and d=="(I)Ljava/lang/String;" {return [True,str(args[0])]}
+    }
+    if owner=="java/lang/Math" {
+        if n=="abs" and d=="(F)F" {return [True,{"wide":"F","value":jf32From(jf32Bits(vfloat(args[0]))&2147483647)}]}
+        if (n=="min" or n=="max") and d=="(FF)F" {
+            var x0=vfloat(args[0]) var y0=vfloat(args[1])
+            if x0!=x0 or y0!=y0 {return [True,vfwide(math.NAN)]}
+            if x0==0 and y0==0 {var sx0=(jf32Bits(x0)&2147483648)!=0 var sy0=(jf32Bits(y0)&2147483648)!=0 return [True,{"wide":"F","value":jf32From((n=="min"?sx0 or sy0:sx0 and sy0)?2147483648:0)}]}
+            return [True,n=="min"?(x0<y0?args[0]:args[1]):(x0>y0?args[0]:args[1])]
+        }
+        if d=="(D)D" {
+            var x0=vdouble(args[0])
+            if n=="abs" {return [True,vdwide(math.abs(x0))]}
+            if n=="sqrt" {return [True,vdwide(math.sqrt(x0))]}
+            if n=="sin" {return [True,vdwide(math.sin(x0))]}
+            if n=="cos" {return [True,vdwide(math.cos(x0))]}
+            if n=="floor" {return [True,vdwide(math.floor(x0))]}
+            if n=="ceil" {return [True,vdwide(math.ceil(x0))]}
+            if n=="log" {return [True,vdwide(math.log(x0))]}
+            if n=="exp" {return [True,vdwide(math.exp(x0))]}
+        }
+        if d=="(DD)D" {
+            var x1=vdouble(args[0]) var y1=vdouble(args[1])
+            if n=="pow" {return [True,vdwide(math.pow(x1,y1))]}
+            if n=="min" or n=="max" {
+                if x1!=x1 or y1!=y1 {return [True,vdwide(math.NAN)]}
+                if x1==0 and y1==0 {
+                    var sx=(net.f64_bytes(x1)[0]&128)!=0 var sy=(net.f64_bytes(y1)[0]&128)!=0
+                    return [True,vdwide(net.f64_from([(n=="min"?sx or sy:sx and sy)?128:0,0,0,0,0,0,0,0]))]
+                }
+                return [True,n=="min"?(x1<y1?args[0]:args[1]):(x1>y1?args[0]:args[1])]
+            }
+        }
+        if n=="abs" and d=="(J)J" {var q=vlong(args[0]) return [True,vwide(q<0?0-q:q)]}
+        if n=="min" and d=="(JJ)J" {return [True,vlong(args[0])<vlong(args[1])?args[0]:args[1]]}
+        if n=="max" and d=="(JJ)J" {return [True,vlong(args[0])>vlong(args[1])?args[0]:args[1]]}
+        if n=="abs" and d=="(I)I" {return [True,ji32(args[0]<0?0-args[0]:args[0])]}
+        if n=="min" and d=="(II)I" {return [True,args[0]<args[1]?args[0]:args[1]]}
+        if n=="max" and d=="(II)I" {return [True,args[0]>args[1]?args[0]:args[1]]}
+    }
+    return [False,null]
+}
+func vinvoke(owner,n,d,recv,args,op) {
+    var stat=op==184
+    if not stat and typeof(recv)=="map" and recv["lambda"]==True and recv["samName"]==n and recv["samDesc"]==d {
+        var target=recv["implementation"] var all=recv["captured"].slice(0,len(recv["captured"])) jappend(all,args)
+        var kind=recv["kind"]
+        if kind==6 {return vinvoke(target[0],target[1],target[2],null,all,184)}
+        if kind==8 {var obj=vnew(target[0]) vinvoke(target[0],"<init>",target[2],obj,all,183) return obj}
+        if [5,7,9].contains(kind) {
+            if len(all)==0 {jfail("lambda receiver missing")}
+            return vinvoke(target[0],target[1],target[2],all[0],all.slice(1,len(all)),kind==5?182:kind==7?183:185)
+        }
+        jfail("unsupported lambda method handle")
+    }
+    var sig0=jdescParts(d)
+    for t in sig0[0] {if not (jtypeRef(t) or ["I","J","D","F","C","Z","B","S"].contains(t)) {jfail("unsupported method argument type "+t)}}
+    if not (jtypeRef(sig0[1]) or ["V","I","J","D","F","C","Z","B","S"].contains(sig0[1])) {jfail("unsupported return type "+sig0[1])}
+    var dispatch=owner
+    if not stat {vnull(recv) if not vsubclass(vclassOf(recv),owner) {jfail("incompatible receiver")} if op==182 or op==185 {dispatch=vclassOf(recv)}}
+    var owners=n=="<init>"?[owner]:vancestors(dispatch)
+    for o in owners {
+        var native0=vnative(o,n,d,recv,args)
+        if native0[0] {return native0[1]}
+        if o=="java/lang/Object" or jbuiltinParent(o)!=null {continue}
+        var c=vload(o) var m=c["methods"][n+d]
+        if m==null or (m["flags"]&1024)!=0 {continue}
+        if ((m["flags"]&8)!=0)!=stat {jfail("method invocation kind mismatch")}
+        if stat {vinitialize(c) if (m["flags"]&256)!=0 {return jniInvoke(c,m,args)} var nativeJit=jitTry(c,m,args) if nativeJit[0] {return nativeJit[1]}}
+        var locals=[] if not stat {locals.push(recv)}
+        for a in args {locals.push(a) if viswide(a) {locals.push(null)}}
+        return jvExecMethod(c,m,locals)
+    }
+    jfail("NoSuchMethodError: "+owner+"."+n+d)
+}
+func vdivide(x,y) {
+    if y==0 {vthrow("ArithmeticException","/ by zero")}
+    var a=x<0?0-x:x var b=y<0?0-y:y
+    var q=floor_int(a/b)
+    if (x<0)!=(y<0) {q=0-q}
+    return q
+}
+func vbinary(op,a,b) {
+    if op==96 {return ji32(a+b)}
+    if op==100 {return ji32(a-b)}
+    if op==104 {return ji32(a*b)}
+    if op==108 {return ji32(vdivide(a,b))}
+    if op==112 {return ji32(a-vdivide(a,b)*b)}
+    if op==120 {return ji32(a<<(b&31))}
+    if op==122 {return ji32(a>>(b&31))}
+    if op==124 {return ji32((a&4294967295)>>(b&31))}
+    if op==126 {return ji32(a&b)}
+    if op==128 {return ji32(a|b)}
+    if op==130 {return ji32(a^b)}
+    jfail("unsupported integer opcode")
+}
+func vlongop(op,a,b) {
+    var x=vlong(a) var y=b
+    if op!=121 and op!=123 and op!=125 {y=vlong(b)}
+    if op==97 {return vwide(x+y)}
+    if op==101 {return vwide(x-y)}
+    if op==105 {return vwide(x*y)}
+    if op==109 or op==113 {
+        if y==0 {vthrow("ArithmeticException","/ by zero")}
+        if x==-9223372036854775808 and y==-1 {return vwide(op==109?x:0)}
+        var rem=x%y
+        return vwide(op==113?rem:(x-rem)/y)
+    }
+    if op==121 {return vwide(x<<(y&63))}
+    if op==123 {return vwide(x>>(y&63))}
+    if op==125 {
+        var shift=y&63
+        if shift==0 {return vwide(x)}
+        return vwide((x>>shift)&(9223372036854775807>>(shift-1)))
+    }
+    if op==127 {return vwide(x&y)}
+    if op==129 {return vwide(x|y)}
+    if op==131 {return vwide(x^y)}
+    jfail("unsupported long opcode")
+}
+func vdop(op,a,b) {
+    var x=vdouble(a) var y=vdouble(b)
+    if op==99 {return vdwide(x+y)}
+    if op==103 {return vdwide(x-y)}
+    if op==107 {return vdwide(x*y)}
+    if op==111 {
+        if y==0 {
+            if x==0 or x!=x {return vdwide(math.NAN)}
+            var neg=(net.f64_bytes(x)[0]&128)!=(net.f64_bytes(y)[0]&128)
+            return vdwide(neg?0-math.INF:math.INF)
+        }
+        return vdwide(x/y)
+    }
+    if op==115 {if y==0 {return vdwide(math.NAN)} return vdwide(x%y)}
+    jfail("unknown double opcode")
+}
+func vconcat(c,cp,i,stack) {
+    var v=rcp(cp,i,18) var nt=rcp(cp,v[2],12)
+    var desc=rutf(cp,nt[2]) var sig=jdescParts(desc)
+    
+    var args=[] var n=len(sig[0])
+    while n>0 {args.push(vpop(stack)) n=n-1}
+    var data=c["attrs"]["BootstrapMethods"]
+    if data==null {jfail("missing bootstrap methods")}
+    var rd=[data,0] var count=ru(rd,2) var ix=v[1] var method=null var constants=[]
+    if ix>=count {jfail("invalid bootstrap index")}
+    var j=0
+    while j<=ix {
+        var b=ru(rd,2) var k=ru(rd,2)
+        var cs=[] while k>0 {cs.push(ru(rd,2)) k=k-1}
+        if j==ix {method=rcp(cp,b,15) constants=cs}
+        j=j+1
+    }
+    var ref=rmember(cp,method[2])
+    if ref[0]=="java/lang/invoke/LambdaMetafactory" and ref[1]=="metafactory" {
+        if len(constants)!=3 or not sig[1].starts_with("L") {jfail("invalid lambda bootstrap")}
+        var sam=rutf(cp,rcp(cp,constants[0],16)[1])
+        var handle=rcp(cp,constants[1],15) var target=rmember(cp,handle[2])
+        var instantiated=rutf(cp,rcp(cp,constants[2],16)[1])
+        var captured=[] var i0=len(args)-1 while i0>=0 {captured.push(args[i0]) i0=i0-1}
+        stack.push({"class":jclassOf(sig[1]),"lambda":True,"samName":rutf(cp,nt[1]),"samDesc":sam,"implementation":target,"kind":handle[1],"captured":captured,"instantiated":instantiated})
+        return null
+    }
+    if sig[1]!="Ljava/lang/String;" or ref[0]!="java/lang/invoke/StringConcatFactory" {jfail("unsupported invokedynamic bootstrap "+ref[0])}
+    var result="" var ai=0 var ci=1
+    if ref[1]=="makeConcat" {
+        while ai<len(args) {result=result+vtext(args[len(args)-1-ai],sig[0][ai]) ai=ai+1}
+    } elif ref[1]=="makeConcatWithConstants" and len(constants)>0 {
+        var recipe=vconstant(cp,constants[0])
+        for ch in recipe {
+            if ord(ch)==1 {
+                if ai>=len(args) {jfail("bad concat recipe")}
+                result=result+vtext(args[len(args)-1-ai],sig[0][ai]) ai=ai+1
+            } elif ord(ch)==2 {
+                if ci>=len(constants) {jfail("bad concat constant")}
+                var value=vconstant(cp,constants[ci]) ci=ci+1
+                result=result+str(value)
+            } else {result=result+ch}
+        }
+    } else {jfail("unsupported concat bootstrap")}
+    if ai!=len(args) or ci!=len(constants) and len(constants)>0 {jfail("invalid concat recipe")}
+    stack.push(result)
+}
+func vexec(c,m,initial) {
+    var context=vcontext() context["depth"]=context["depth"]+1
+    if context["depth"]>512 {jfail("StackOverflowError: call depth limit")}
+    if m["code"]==null {jfail("native/abstract method: "+m["name"])}
+    qflow(c,m)
+    var code=m["code"] var cp=c["cp"] var rd=[code,0] var l=fill_list(m["locals"],null) var s=[]
+    var ii=0 for x in initial {vset(l,ii,x) ii=ii+1}
+    var at=0
+    while True {
+      try {
+        while rd[1]<len(code) {
+        at=rd[1] var op=ru(rd,1)
+        if op==0 {}
+        elif op==1 {s.push(null)}
+        elif op>=2 and op<=8 {s.push(op-3)}
+        elif op==9 or op==10 {s.push(vwide(op-9))}
+        elif op>=11 and op<=13 {s.push(vfwide(op-11))}
+        elif op==14 or op==15 {s.push(vdwide(op-14))}
+        elif op==16 {s.push(ji8(ru(rd,1)))}
+        elif op==17 {s.push(ji16(ru(rd,2)))}
+        elif op==18 or op==19 or op==20 {s.push(vconstant(cp,ru(rd,op==18?1:2)))}
+        elif op==21 or op==22 or op==23 or op==24 or op==25 {s.push(vlocal(l,ru(rd,1)))}
+        elif op>=26 and op<=29 {s.push(vlocal(l,op-26))}
+        elif op>=30 and op<=33 {s.push(vlocal(l,op-30))}
+        elif op>=34 and op<=37 {s.push(vlocal(l,op-34))}
+        elif op>=38 and op<=41 {s.push(vlocal(l,op-38))}
+        elif op>=42 and op<=45 {s.push(vlocal(l,op-42))}
+        elif op==54 or op==55 or op==56 or op==57 or op==58 {vset(l,ru(rd,1),vpop(s))}
+        elif op>=59 and op<=62 {vset(l,op-59,vpop(s))}
+        elif op>=63 and op<=66 {vset(l,op-63,vpop(s))}
+        elif op>=67 and op<=70 {vset(l,op-67,vpop(s))}
+        elif op>=71 and op<=74 {vset(l,op-71,vpop(s))}
+        elif op>=75 and op<=78 {vset(l,op-75,vpop(s))}
+        elif [46,47,48,49,50,51,52,53].contains(op) {var index=vpop(s) var arr=vpop(s) s.push(varray(arr,index))}
+        elif [79,80,81,82,83,84,85,86].contains(op) {
+            var value=vpop(s) var ix=vpop(s) var array=vpop(s) varray(array,ix)
+            if op==84 {value=array["class"]=="[Z"?value&1:ji8(value&255)} elif op==85 {value=value&65535} elif op==86 {value=ji16(value&65535)}
+            if op==83 and value!=null {var target= array["class"].substring(1,len(array["class"])) if not vsubclass(vclassOf(value),jclassOf(target)) {vthrow("ArrayStoreException",null)}}
+            varrayData(array)[ix]=value
+        }
+        elif op==87 {vpop(s)}
+        elif op==88 {var p2=vpop(s) if not viswide(p2) {vpop(s)}}
+        elif op==89 {var a=vpop(s) s.push(a) s.push(a)}
+        elif op==90 {var a2=vpop(s) var b2=vpop(s) s.push(a2) s.push(b2) s.push(a2)}
+        elif op==92 {var a3=vpop(s) if viswide(a3) {s.push(a3) s.push(a3)} else {var b3=vpop(s) s.push(b3) s.push(a3) s.push(b3) s.push(a3)}}
+        elif op==95 {var a4=vpop(s) var b4=vpop(s) s.push(a4) s.push(b4)}
+        elif [96,100,104,108,112,120,122,124,126,128,130].contains(op) {
+            var b=vpop(s) var a5=vpop(s) s.push(vbinary(op,a5,b))
+        }
+        elif [97,101,105,109,113,121,123,125,127,129,131].contains(op) {var r2=vpop(s) var l2=vpop(s) s.push(vlongop(op,l2,r2))}
+        elif [99,103,107,111,115].contains(op) {var dr=vpop(s) var dl=vpop(s) s.push(vdop(op,dl,dr))}
+        elif [98,102,106,110,114].contains(op) {var r=vfloat(vpop(s)) var l0=vfloat(vpop(s)) s.push(vfwide(vdouble(vdop(op+1,vdwide(l0),vdwide(r)))))}
+        elif op==118 {var raw=jf32Bits(vfloat(vpop(s))) s.push({"wide":"F","value":jf32From(raw^2147483648)})}
+        elif op==134 {s.push(vfwide(vpop(s)))}
+        elif op==137 {s.push(vfwide(vlong(vpop(s))))}
+        elif op==141 {s.push(vdwide(vfloat(vpop(s))))}
+        elif op==144 {s.push(vfwide(vdouble(vpop(s))))}
+        elif op==149 or op==150 {var r=vfloat(vpop(s)) var l0=vfloat(vpop(s)) s.push(l0!=l0 or r!=r?(op==149?-1:1):l0<r?-1:l0>r?1:0)}
+        elif op==119 {var bits=net.f64_bytes(vdouble(vpop(s))) bits[0]=bits[0]^128 s.push(vdwide(net.f64_from(bits)))}
+        elif op==135 {s.push(vdwide(vpop(s)))}
+        elif op==138 {s.push(vdwide(vlong(vpop(s))))}
+        elif op==151 or op==152 {
+            var dd=vdouble(vpop(s)) var dl2=vdouble(vpop(s))
+            s.push(dl2!=dl2 or dd!=dd?(op==151?-1:1):dl2<dd?-1:dl2>dd?1:0)
+        }
+        elif op==117 {s.push(vwide(0-vlong(vpop(s))))}
+        elif op==133 {s.push(vwide(vpop(s)))}
+        elif op==136 {s.push(ji32(vlong(vpop(s))))}
+        elif op==139 or op==140 or op==142 or op==143 {
+            var d=op==139 or op==140?vfloat(vpop(s)):vdouble(vpop(s)) var value=0
+            if d==d {
+                if op==142 or op==139 {value=d>=2147483647?2147483647:d<=-2147483648?-2147483648:d<0?0-floor_int(0-d):floor_int(d)}
+                else {value=d>=9223372036854775808.0?9223372036854775807:d<=-9223372036854775808.0?-9223372036854775808:d<0?0-floor_int(0-d):floor_int(d)}
+            }
+            s.push(op==142 or op==139?value:vwide(value))
+        }
+        elif op==148 {var r3=vlong(vpop(s)) var l3=vlong(vpop(s)) s.push(l3<r3?-1:l3>r3?1:0)}
+        elif op==116 {s.push(ji32(0-vpop(s)))}
+        elif op==132 {var slot=ru(rd,1) vset(l,slot,ji32(vlocal(l,slot)+ji8(ru(rd,1))))}
+        elif op==145 {s.push(ji8(vpop(s)&255))}
+        elif op==146 {s.push(vpop(s)&65535)}
+        elif op==147 {s.push(ji16(vpop(s)&65535))}
+        elif op>=153 and op<=166 or op==198 or op==199 {
+            var delta=ji16(ru(rd,2)) var right=0 var left=null var cond=False
+            if op>=159 and op<=166 {right=vpop(s)}
+            left=vpop(s)
+            if op==153 or op==159 {cond=left==right}
+            elif op==154 or op==160 {cond=left!=right}
+            elif op==155 or op==161 {cond=left<right}
+            elif op==156 or op==162 {cond=left>=right}
+            elif op==157 or op==163 {cond=left>right}
+            elif op==158 or op==164 {cond=left<=right}
+            elif op==165 {cond=same(left,right)}
+            elif op==166 {cond=not same(left,right)}
+            elif op==198 {cond=left==null}
+            elif op==199 {cond=left!=null}
+            if cond {rd[1]=at+delta}
+        }
+        elif op==167 {rd[1]=at+ji16(ru(rd,2))}
+        elif op==200 {rd[1]=at+ji32(ru(rd,4))}
+        elif op==170 or op==171 {
+            var key=vpop(s)
+            while rd[1]%4!=0 {ru(rd,1)}
+            var dest=ji32(ru(rd,4))
+            if op==170 {
+                var low=ji32(ru(rd,4)) var high=ji32(ru(rd,4))
+                if high<low or high-low>16384 {jfail("invalid tableswitch")}
+                var cur=low
+                while cur<=high {var branch=ji32(ru(rd,4)) if cur==key {dest=branch} cur=cur+1}
+            } else {
+                var count=ru(rd,4)
+                if count>8192 {jfail("invalid lookupswitch")}
+                while count>0 {var match=ji32(ru(rd,4)) var branch2=ji32(ru(rd,4)) if match==key {dest=branch2} count=count-1}
+            }
+            rd[1]=at+dest
+        }
+        elif op==172 or op==173 or op==174 or op==175 or op==176 {var result=vpop(s) context["depth"]=context["depth"]-1 return result}
+        elif op==177 {context["depth"]=context["depth"]-1 return null}
+        elif op>=178 and op<=181 {
+            var ref=rmember(cp,ru(rd,2)) var owner=ref[0] var name=ref[1]
+            if op==178 and name=="TYPE" and junboxType(owner)!=null {s.push(vclassObject(junboxType(owner)))}
+            elif op==178 and owner=="java/lang/System" and name=="out" {s.push({"class":"java/io/PrintStream"})}
+            else {
+                var cl=vfield(owner,name,ref[2])
+                var field=cl["fields"][name]
+                if ((field["flags"]&8)!=0)!=(op==178 or op==179) {jfail("field static/instance mismatch")}
+                if op==178 or op==179 {vinitialize(cl)}
+                if op==178 {s.push(cl["static"][name])}
+                elif op==179 {cl["static"][name]=vpop(s)}
+                elif op==180 {var obj=vnull(vpop(s)) s.push(obj["fields"][cl["name"]+"."+name])}
+                else {var val=vpop(s) var obj2=vnull(vpop(s)) obj2["fields"][cl["name"]+"."+name]=val}
+            }
+        }
+        elif op>=182 and op<=185 {
+            var ref2=rmember(cp,ru(rd,2)) var sig=jdescParts(ref2[2]) if op==185 {ru(rd,1) if ru(rd,1)!=0 {jfail("bad invokeinterface")}}
+            var args=fill_list(len(sig[0]),null) var k=len(args)-1
+            while k>=0 {args[k]=vpop(s) k=k-1}
+            var recv=null if op!=184 {recv=vpop(s)}
+            var rv=vinvoke(ref2[0],ref2[1],ref2[2],recv,args,op)
+            if sig[1]!="V" {s.push(rv)}
+        }
+        elif op==186 {var ci=ru(rd,2) if ru(rd,2)!=0 {jfail("bad invokedynamic")} vconcat(c,cp,ci,s)}
+        elif op==187 {s.push(vnew(rclass(cp,ru(rd,2))))}
+        elif op==188 or op==189 {
+            var type0=ru(rd,op==188?1:2) var n=vpop(s)
+            if n<0 {vthrow("NegativeArraySizeException",null)}
+            if n>10000000 {jfail("array exceeds runtime limit")}
+            if op==188 and not [4,5,6,7,8,9,10,11].contains(type0) {jfail("unsupported array primitive")}
+            var desc=null
+            if op==188 {var types={"4":"Z","5":"C","6":"F","7":"D","8":"B","9":"S","10":"I","11":"J"} desc="["+types[str(type0)]}
+            else {var name=rclass(cp,type0) desc=name.starts_with("[")?"["+name:"[L"+name+";"}
+            s.push(vnewArray(desc,fill_list(n,op==188?type0==11?vwide(0):type0==7?vdwide(0):type0==6?vfwide(0):0:null)))
+        }
+        elif op==196 {
+            var wideOp=ru(rd,1) var local=ru(rd,2)
+            if wideOp>=21 and wideOp<=25 {s.push(vlocal(l,local))}
+            elif wideOp>=54 and wideOp<=58 {vset(l,local,vpop(s))}
+            elif wideOp==132 {vset(l,local,ji32(vlocal(l,local)+ji16(ru(rd,2))))}
+            else {jfail("unsupported wide opcode")}
+        }
+        elif op==197 {
+            var desc=rclass(cp,ru(rd,2)) var count=ru(rd,1) var dims=fill_list(count,0) var i=count-1
+            while i>=0 {dims[i]=vpop(s) i=i-1}
+            var total=1 var cost=0
+            for n in dims {if n<0 {vthrow("NegativeArraySizeException",null)} if n>10000000 or (n>0 and total>10000000/n) {jfail("multiarray exceeds limit")} total=total*n cost=cost+total if cost>10000000 {jfail("multiarray exceeds limit")}}
+            s.push(vmultiArray(desc,dims,0))
+        }
+        elif op==190 {s.push(len(varrayData(vpop(s))))}
+        elif op==191 {var ex=vnull(vpop(s)) if not vsubclass(vclassOf(ex),"java/lang/Throwable") {jfail("athrow requires Throwable")} ex["javaException"]=True vraise(ex)}
+        elif op==194 {jvMonitorEnter(vpop(s))}
+        elif op==195 {jvMonitorExit(vpop(s))}
+        elif op==192 or op==193 {
+            var target=rclass(cp,ru(rd,2)) var obj3=vpop(s)
+            var match=obj3!=null and vsubclass(vclassOf(obj3),target)
+            if op==193 {s.push(match?1:0)} else {if obj3!=null and not match {vthrow("ClassCastException",target)} s.push(obj3)}
+        }
+        else {jfail("unsupported opcode "+str(op)+" at "+str(at)+" in "+c["name"]+"."+m["name"])}
+        if rd[1]<0 or rd[1]>len(code) or len(s)>m["stack"] {jfail("invalid bytecode state")}
+        }
+        jfail("method fell off end: "+m["name"])
+      } catch(java_caught) {
+        var found=False
+        if java_caught=="DragonJDK: Java exception" and context["thrown"]!=null {
+            for h in m["handlers"] {
+                if at>=h[0] and at<h[1] and (h[3]==0 or vsubclass(context["thrown"]["class"],rclass(cp,h[3]))) {s=[context["thrown"]] context["thrown"]=null rd[1]=h[2] found=True break}
+            }
+        }
+        if not found {context["depth"]=context["depth"]-1 raise java_caught}
+      }
+    }
+}
+func runJava(main0,args,paths,jars) {
+    VClassObjects={} VBoxCache={} JVMain={"depth":0,"thrown":null,"token":1} JVThreaded=False JVContexts={} JVWorkers=[] VV={} VPATH=paths VJARS=jars VIntern={}
+    var n=main0.replace(".","/")
+    var c=vload(n) var m=c["methods"]["main([Ljava/lang/String;)V"]
+    if m==null or (m["flags"]&9)!=9 {jfail("public static void main(String[] args) not found")}
+    vinitialize(c) vexec(c,m,[vnewArray("[Ljava/lang/String;",args)])
+}
